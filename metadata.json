@@ -1,0 +1,6 @@
+{
+  "name": "إتقان | ITQAN",
+  "description": "منصة رقمية متكاملة لإدارة مراكز تحفيظ القرآن الكريم والسنة النبوية — نحو جيل قرآني متميز.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
