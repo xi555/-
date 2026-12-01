@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import type { Database } from 'sql.js';
+import type { ItqanDb } from './db.ts';
 import { QURAN_SURAHS } from '../src/data/quranSurahs.ts';
 import { ALL_PERMISSIONS, DEFAULT_ROLE_PERMISSIONS, hashPassword } from './auth.ts';
 import { queryOne, runSql } from './db.ts';
@@ -13,47 +13,72 @@ const DEFAULT_GRADING_SCALE = [
   { min: 0, max: 59.99, label: 'راسب' },
 ];
 
-export function seedReferenceTables(db: Database): void {
-  const existingSurahs = queryOne<{ cnt: number }>(db, 'SELECT COUNT(*) as cnt FROM quran_surahs');
-  if (!existingSurahs || existingSurahs.cnt === 0) {
-    for (const s of QURAN_SURAHS) {
-      runSql(
-        db,
-        'INSERT OR IGNORE INTO quran_surahs (number, name_ar, name_en, ayah_count, juz_start, juz_end, revelation_type) VALUES (?, ?, ?, ?, ?, ?, ?)',
-        [s.number, s.nameAr, s.nameEn, s.ayahCount, s.juzStart, s.juzEnd, s.revelationType]
-      );
+export async function seedReferenceTables(db: ItqanDb): Promise<void> {
+  const existingSurahs = await queryOne<{ cnt: number | string }>(db, 'SELECT COUNT(*) as cnt FROM quran_surahs');
+  const existingTemplates = await queryOne<{ cnt: number | string }>(db, 'SELECT COUNT(*) as cnt FROM certificate_templates');
+  const existingPerms = await queryOne<{ cnt: number | string }>(db, 'SELECT COUNT(*) as cnt FROM permissions');
+
+  const needsSurahs = !existingSurahs || Number(existingSurahs.cnt || 0) < QURAN_SURAHS.length;
+  const needsTemplates = !existingTemplates || Number(existingTemplates.cnt || 0) < 5;
+  const needsPerms = !existingPerms || Number(existingPerms.cnt || 0) < ALL_PERMISSIONS.length;
+
+  if (!needsSurahs && !needsTemplates && !needsPerms) {
+    return;
+  }
+
+  await db.transaction(async (tx) => {
+    if (needsSurahs) {
+      for (const s of QURAN_SURAHS) {
+        await runSql(
+          tx,
+          'INSERT OR IGNORE INTO quran_surahs (number, name_ar, name_en, ayah_count, juz_start, juz_end, revelation_type) VALUES (?, ?, ?, ?, ?, ?, ?)',
+          [s.number, s.nameAr, s.nameEn, s.ayahCount, s.juzStart, s.juzEnd, s.revelationType]
+        );
+      }
     }
-  }
 
-  const roleDefs = [
-    { id: 'super_admin', name_ar: 'مسؤول النظام العام', description: 'صلاحيات شاملة لجميع المراكز والإعدادات' },
-    { id: 'admin', name_ar: 'إداري المركز', description: 'إدارة شاملة للمركز التابع له' },
-    { id: 'teacher', name_ar: 'محفظ', description: 'إدارة الحلقات والحضور والتسميع المسندة إليه' },
-    { id: 'student', name_ar: 'طالب', description: 'متابعة الملف الشخصي والحفظ والنتائج والشهادات' },
-  ];
-  for (const r of roleDefs) {
-    runSql(db, 'INSERT OR IGNORE INTO roles (id, name_ar, description) VALUES (?, ?, ?)', [r.id, r.name_ar, r.description]);
-  }
+    const roleDefs = [
+      { id: 'super_admin', name_ar: 'مسؤول النظام العام', description: 'صلاحيات شاملة لجميع المراكز والإعدادات' },
+      { id: 'admin', name_ar: 'إداري المركز', description: 'إدارة شاملة للمركز التابع له' },
+      { id: 'teacher', name_ar: 'محفظ', description: 'إدارة الحلقات والحضور والتسميع المسندة إليه' },
+      { id: 'student', name_ar: 'طالب', description: 'متابعة الملف الشخصي والحفظ والنتائج والشهادات' },
+    ];
+    for (const r of roleDefs) {
+      await runSql(tx, 'INSERT OR IGNORE INTO roles (id, name_ar, description) VALUES (?, ?, ?)', [
+        r.id,
+        r.name_ar,
+        r.description,
+      ]);
+    }
 
-  for (const perm of ALL_PERMISSIONS) {
-    runSql(db, 'INSERT OR IGNORE INTO permissions (key, label_ar, category) VALUES (?, ?, ?)', [perm, perm, 'general']);
-  }
+    for (const perm of ALL_PERMISSIONS) {
+      await runSql(tx, 'INSERT OR IGNORE INTO permissions (key, label_ar, category) VALUES (?, ?, ?)', [
+        perm,
+        perm,
+        'general',
+      ]);
+    }
 
-  const templates = [
-    { id: 'emerald_royal', name_ar: 'الزمرد الملكي', style_key: 'emerald_royal' },
-    { id: 'classic_gold', name_ar: 'المخطوط الذهبي', style_key: 'classic_gold' },
-    { id: 'minimal_modern', name_ar: 'التصميم العصري الهادئ', style_key: 'minimal_modern' },
-    { id: 'executive_dark', name_ar: 'الداكن التنفيذي', style_key: 'executive_dark' },
-    { id: 'heritage_geometric', name_ar: 'الهندسي التراثي', style_key: 'heritage_geometric' },
-  ];
-  for (const t of templates) {
-    runSql(db, 'INSERT OR IGNORE INTO certificate_templates (id, name_ar, style_key) VALUES (?, ?, ?)', [t.id, t.name_ar, t.style_key]);
-  }
+    const templates = [
+      { id: 'emerald_royal', name_ar: 'الزمرد الملكي', style_key: 'emerald_royal' },
+      { id: 'classic_gold', name_ar: 'المخطوط الذهبي', style_key: 'classic_gold' },
+      { id: 'minimal_modern', name_ar: 'التصميم العصري الهادئ', style_key: 'minimal_modern' },
+      { id: 'executive_dark', name_ar: 'الداكن التنفيذي', style_key: 'executive_dark' },
+      { id: 'heritage_geometric', name_ar: 'الهندسي التراثي', style_key: 'heritage_geometric' },
+    ];
+    for (const t of templates) {
+      await runSql(tx, 'INSERT OR IGNORE INTO certificate_templates (id, name_ar, style_key) VALUES (?, ?, ?)', [
+        t.id,
+        t.name_ar,
+        t.style_key,
+      ]);
+    }
+  });
 }
 
-export function seedPreviewCentersData(db: Database, previewTempPassword?: string): void {
-  const existingCenters = queryOne<{ cnt: number }>(db, 'SELECT COUNT(*) as cnt FROM centers WHERE deleted = 0');
-  if (existingCenters && existingCenters.cnt > 0) return;
+export async function seedPreviewCentersData(db: ItqanDb, previewTempPassword?: string): Promise<void> {
+  const existingCenters = await queryOne<{ cnt: number | string }>(db, 'SELECT COUNT(*) as cnt FROM centers WHERE deleted = 0');
+  if (existingCenters && Number(existingCenters.cnt || 0) > 0) return;
 
   const now = new Date().toISOString();
   const today = now.slice(0, 10);
@@ -107,7 +132,7 @@ export function seedPreviewCentersData(db: Database, previewTempPassword?: strin
   ];
 
   for (const c of centers) {
-    runSql(
+    await runSql(
       db,
       `INSERT INTO centers (id, code, name, governorate, region, address, director_name, phone, founded_at, supervising_body, status, notes, version, created_at, updated_at, deleted)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0)`,
@@ -119,7 +144,7 @@ export function seedPreviewCentersData(db: Database, previewTempPassword?: strin
         ? 'مركز العجمي القديم لتعليم وتحفيظ القرآن الكريم والسنة النبوية'
         : `${c.name} لتعليم وتحفيظ القرآن الكريم`;
 
-    runSql(
+    await runSql(
       db,
       `INSERT INTO center_settings (center_id, work_days, default_start_time, default_end_time, absence_alert_threshold, passing_score, grading_scale, default_certificate_template, report_header, hijri_offset, center_display_name, director_name, logo_data_url, logo_deleted, logo_position, logo_size, stamp_label, signature_data_url, certificate_templates)
        VALUES (?, ?, '16:00', '18:00', 3, 60, ?, 'emerald_royal', ?, 0, ?, ?, '', 0, 'top-center', 160, ?, '', '[]')`,
@@ -208,7 +233,7 @@ export function seedPreviewCentersData(db: Database, previewTempPassword?: strin
   ];
 
   for (const t of teachers) {
-    runSql(
+    await runSql(
       db,
       `INSERT INTO teachers (id, center_id, full_name, national_id, birth_date, phone, qiraat_courses, academic_qualification, ijazat, memorization_amount, experience_years, start_date, training_courses, employment_status, notes, version, created_at, updated_at, deleted)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0)`,
@@ -289,7 +314,7 @@ export function seedPreviewCentersData(db: Database, previewTempPassword?: strin
   ];
 
   for (const c of circles) {
-    runSql(
+    await runSql(
       db,
       `INSERT INTO circles (id, code, name, center_id, teacher_id, substitute_teacher_id, age_group, quran_level, work_days, start_time, end_time, location, max_capacity, status, plan_summary, version, created_at, updated_at, deleted)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0)`,
@@ -454,7 +479,7 @@ export function seedPreviewCentersData(db: Database, previewTempPassword?: strin
   ];
 
   for (const s of students) {
-    runSql(
+    await runSql(
       db,
       `INSERT INTO students (id, center_id, full_name, national_id, birth_date, phone, teacher_id, circle_id, photo_url, guardian_name, guardian_phone, address, school_grade, enrolled_at, previous_memorization, tajweed_level, status, notes, transfer_history, version, created_at, updated_at, deleted)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 1, ?, ?, 0)`,
@@ -498,7 +523,7 @@ export function seedPreviewCentersData(db: Database, previewTempPassword?: strin
       },
     ];
     for (const u of previewUsers) {
-      runSql(
+      await runSql(
         db,
         `INSERT OR IGNORE INTO users (id, national_id, full_name, role, center_id, phone, birth_date, job_title, hire_date, status, password_hash, must_change_password, linked_entity_id, version, created_at, updated_at, deleted)
          VALUES (?, ?, ?, ?, ?, ?, '1990-01-01', ?, ?, 'نشط', ?, 1, ?, 1, ?, ?, 0)`,
@@ -506,7 +531,7 @@ export function seedPreviewCentersData(db: Database, previewTempPassword?: strin
       );
       const perms = DEFAULT_ROLE_PERMISSIONS[u.role as keyof typeof DEFAULT_ROLE_PERMISSIONS] || [];
       for (const p of perms) {
-        runSql(db, 'INSERT OR IGNORE INTO user_permissions (user_id, permission_key) VALUES (?, ?)', [u.id, p]);
+        await runSql(db, 'INSERT OR IGNORE INTO user_permissions (user_id, permission_key) VALUES (?, ?)', [u.id, p]);
       }
     }
   }
@@ -520,7 +545,7 @@ export function seedPreviewCentersData(db: Database, previewTempPassword?: strin
     { id: 'att-s5', center_id: 'ctr-othman', circle_id: 'cir-4', date: today },
   ];
   for (const s of sampleSessions) {
-    runSql(
+    await runSql(
       db,
       `INSERT OR IGNORE INTO attendance_sessions (id, center_id, circle_id, date, recorded_by, notes, version, created_at, updated_at, deleted)
        VALUES (?, ?, ?, ?, 'الشيخ أحمد محمود عبد الله النجار', '', 1, ?, ?, 0)`,
@@ -540,7 +565,7 @@ export function seedPreviewCentersData(db: Database, previewTempPassword?: strin
     { id: 'ar-9', session_id: 'att-s5', center_id: 'ctr-othman', circle_id: 'cir-4', student_id: 'std-7', date: today, status: 'حاضر', reason: '' },
   ];
   for (const r of attRecords) {
-    runSql(
+    await runSql(
       db,
       `INSERT OR IGNORE INTO attendance_records (id, session_id, center_id, circle_id, student_id, date, status, reason, version, created_at, updated_at, deleted)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0)`,
@@ -673,7 +698,7 @@ export function seedPreviewCentersData(db: Database, previewTempPassword?: strin
   ];
 
   for (const r of recitations) {
-    runSql(
+    await runSql(
       db,
       `INSERT INTO recitations (id, center_id, circle_id, student_id, teacher_id, date, surah_number, from_ayah, to_ayah, type, mem_errors, tajweed_errors, prompts_count, mem_score, tajweed_score, rating, notes, next_homework, version, created_at, updated_at, deleted)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0)`,
@@ -682,7 +707,7 @@ export function seedPreviewCentersData(db: Database, previewTempPassword?: strin
   }
 
   // Memorization Plans
-  runSql(
+  await runSql(
     db,
     `INSERT INTO memorization_plans (id, center_id, name, target_type, target_id, start_date, end_date, target_amount, daily_mem, daily_review, weekly_goal, monthly_goal, recitation_days, progress_percent, status, version, created_at, updated_at, deleted)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0)`,
@@ -708,26 +733,26 @@ export function seedPreviewCentersData(db: Database, previewTempPassword?: strin
   );
 
   // Exams & Results
-  runSql(
+  await runSql(
     db,
     `INSERT INTO exams (id, center_id, circle_id, name, type, syllabus, date, examiner_name, total_score, passing_score, status, version, created_at, updated_at, deleted)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 100, 60, 'معتمد', 1, ?, ?, 0)`,
     ['exm-1', 'ctr-ajami', 'cir-1', 'اختبار الأجزاء السنوي — المرحلة الأولى', 'اختبار أجزاء القرآن', 'من سورة المجادلة إلى الناس', today, 'الشيخ طارق عادل الشاذلي', now, now]
   );
-  runSql(
+  await runSql(
     db,
     `INSERT INTO exams (id, center_id, circle_id, name, type, syllabus, date, examiner_name, total_score, passing_score, status, version, created_at, updated_at, deleted)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 100, 70, 'مجدول', 1, ?, ?, 0)`,
     ['exm-2', 'ctr-othman', 'cir-4', 'اختبار إتقان سورة الفاتحة', 'اختبار إتقان الفاتحة', 'سورة الفاتحة — مخارج وصفات الحروف', nextWeek, 'الشيخ عمر فاروق المهدي', now, now]
   );
 
-  runSql(
+  await runSql(
     db,
     `INSERT INTO exam_results (id, exam_id, center_id, student_id, mem_score, tajweed_score, performance_score, total_score, percentage, grade, passed, status, examiner_notes, version, created_at, updated_at, deleted)
      VALUES (?, ?, ?, ?, 48, 28, 19, 95, 95, 'ممتاز', 1, 'معتمد', 'قراءة متقنة وأداء رفيع', 1, ?, ?, 0)`,
     ['exr-1', 'exm-1', 'ctr-ajami', 'std-1', now, now]
   );
-  runSql(
+  await runSql(
     db,
     `INSERT INTO exam_results (id, exam_id, center_id, student_id, mem_score, tajweed_score, performance_score, total_score, percentage, grade, passed, status, examiner_notes, version, created_at, updated_at, deleted)
      VALUES (?, ?, ?, ?, 43, 25, 18, 86, 86, 'جيد جدًا مرتفع', 1, 'معتمد', 'أداء جيد جدًا مع ضبط المدود', 1, ?, ?, 0)`,
@@ -735,7 +760,7 @@ export function seedPreviewCentersData(db: Database, previewTempPassword?: strin
   );
 
   // Certificates
-  runSql(
+  await runSql(
     db,
     `INSERT INTO certificates (id, center_id, student_id, exam_id, serial_number, type, template_id, recipient_name, center_name, title, body_text, reason, score, grade, issue_date, teacher_name, examiner_name, director_name, include_stamp, version, created_at, updated_at, deleted)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?, 0)`,
@@ -803,7 +828,7 @@ export function seedPreviewCentersData(db: Database, previewTempPassword?: strin
     },
   ];
   for (const t of tasks) {
-    runSql(
+    await runSql(
       db,
       `INSERT INTO tasks (id, center_id, title, description, assignee_name, assigned_at, due_date, priority, progress, status, follow_up_notes, version, created_at, updated_at, deleted)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0)`,
@@ -812,7 +837,7 @@ export function seedPreviewCentersData(db: Database, previewTempPassword?: strin
   }
 
   // Meetings, Decisions, Supervisory Visits, Admin Plans
-  runSql(
+  await runSql(
     db,
     `INSERT INTO meetings (id, center_id, title, date, location, attendees, absentees, agenda, minutes, decisions, recommendations, responsible, version, created_at, updated_at, deleted)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0)`,
@@ -834,7 +859,7 @@ export function seedPreviewCentersData(db: Database, previewTempPassword?: strin
     ]
   );
 
-  runSql(
+  await runSql(
     db,
     `INSERT INTO decisions (id, center_id, decision_number, title, content, issuing_authority, target_audience, date, execution_status, version, created_at, updated_at, deleted)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0)`,
@@ -853,7 +878,7 @@ export function seedPreviewCentersData(db: Database, previewTempPassword?: strin
     ]
   );
 
-  runSql(
+  await runSql(
     db,
     `INSERT INTO supervisory_visits (id, center_id, supervisor_name, circle_id, teacher_id, date, objectives, strengths, improvements, pedagogical_notes, recommendations, follow_up_actions, version, created_at, updated_at, deleted)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0)`,
@@ -875,7 +900,7 @@ export function seedPreviewCentersData(db: Database, previewTempPassword?: strin
     ]
   );
 
-  runSql(
+  await runSql(
     db,
     `INSERT INTO admin_plans (id, center_id, title, period, objectives, kpis, responsibilities, activities, completion_percent, version, created_at, updated_at, deleted)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 68, 1, ?, ?, 0)`,
@@ -894,7 +919,7 @@ export function seedPreviewCentersData(db: Database, previewTempPassword?: strin
   );
 
   // Courses & Activities
-  runSql(
+  await runSql(
     db,
     `INSERT INTO courses (id, center_id, name, category, trainer_name, target_audience, hours, start_date, end_date, location, description, status, participants, version, created_at, updated_at, deleted)
      VALUES (?, ?, ?, ?, ?, ?, 16, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0)`,
@@ -919,7 +944,7 @@ export function seedPreviewCentersData(db: Database, previewTempPassword?: strin
     ]
   );
 
-  runSql(
+  await runSql(
     db,
     `INSERT INTO activities (id, center_id, name, type, date, target_audience, participants_count, supervising_team, follow_up_owner, objectives, summary, pedagogical_notes, outcomes, recommendations, version, created_at, updated_at, deleted)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0)`,
@@ -944,13 +969,13 @@ export function seedPreviewCentersData(db: Database, previewTempPassword?: strin
   );
 
   // Notifications
-  runSql(
+  await runSql(
     db,
     `INSERT INTO notifications (id, center_id, target_scope, target_id, category, title, message, sender_name, read_by, version, created_at, updated_at, deleted)
      VALUES (?, NULL, 'all', NULL, 'تعميم', 'تعميم مركزي: تفعيل العمل بالنظام الرقمي دون إنترنت', 'نُذكّر جميع المراكز بتفعيل المزامنة الدورية وحفظ نسخة احتياطية مشفرة نهاية كل أسبوع.', 'إدارة منصة إتقان', '[]', 1, ?, ?, 0)`,
     ['ntf-1', now, now]
   );
-  runSql(
+  await runSql(
     db,
     `INSERT INTO notifications (id, center_id, target_scope, target_id, category, title, message, sender_name, read_by, version, created_at, updated_at, deleted)
      VALUES (?, 'ctr-ajami', 'center', 'ctr-ajami', 'اختبار', 'موعد اختبار إتقان الفاتحة الأسبوع القادم', 'يرجى استكمال ترشيح الطلاب في حلقات التمهيدي قبل يوم الخميس.', 'إدارة مركز العجمي القديم', '[]', 1, ?, ?, 0)`,
@@ -958,21 +983,21 @@ export function seedPreviewCentersData(db: Database, previewTempPassword?: strin
   );
 }
 
-export function createInitialSuperAdmin(
-  db: Database,
+export async function createInitialSuperAdmin(
+  db: ItqanDb,
   params: { nationalId: string; fullName: string; password: string; phone?: string }
-): string {
+): Promise<string> {
   const now = new Date().toISOString();
   const id = `usr-sa-${crypto.randomUUID().slice(0, 8)}`;
   const passwordHash = hashPassword(params.password);
-  runSql(
+  await runSql(
     db,
     `INSERT INTO users (id, national_id, full_name, role, center_id, phone, birth_date, job_title, hire_date, status, password_hash, must_change_password, linked_entity_id, version, created_at, updated_at, deleted)
      VALUES (?, ?, ?, 'super_admin', NULL, ?, '', 'مسؤول النظام العام', ?, 'نشط', ?, 0, NULL, 1, ?, ?, 0)`,
     [id, params.nationalId, params.fullName, params.phone || '', now.slice(0, 10), passwordHash, now, now]
   );
   for (const perm of ALL_PERMISSIONS) {
-    runSql(db, 'INSERT OR IGNORE INTO user_permissions (user_id, permission_key) VALUES (?, ?)', [id, perm]);
+    await runSql(db, 'INSERT OR IGNORE INTO user_permissions (user_id, permission_key) VALUES (?, ?)', [id, perm]);
   }
   return id;
 }

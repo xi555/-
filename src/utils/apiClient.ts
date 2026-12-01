@@ -15,6 +15,17 @@ export class ApiClientError extends Error {
   }
 }
 
+const API_BASE_URL =
+  typeof import.meta !== 'undefined' && import.meta.env && typeof import.meta.env.VITE_API_BASE_URL === 'string'
+    ? import.meta.env.VITE_API_BASE_URL.trim().replace(/\/api\/?$/i, '').replace(/\/+$/, '')
+    : '';
+
+export function resolveApiUrl(input: string): string {
+  if (/^https?:\/\//i.test(input)) return input;
+  const normalizedPath = input.startsWith('/') ? input : `/${input}`;
+  return API_BASE_URL ? `${API_BASE_URL}${normalizedPath}` : normalizedPath;
+}
+
 export async function apiFetchJson<T = Record<string, unknown>>(
   input: string,
   init: RequestInit = {}
@@ -27,9 +38,11 @@ export async function apiFetchJson<T = Record<string, unknown>>(
     headers.set('Content-Type', 'application/json');
   }
 
+  const targetUrl = resolveApiUrl(input);
+
   let res: Response;
   try {
-    res = await fetch(input, { ...init, headers });
+    res = await fetch(targetUrl, { ...init, headers });
   } catch {
     throw new ApiClientError('تعذر الاتصال بالخادم حاليًا. تحقق من اتصال الشبكة.', {
       status: 0,
@@ -48,6 +61,16 @@ export async function apiFetchJson<T = Record<string, unknown>>(
     trimmed.startsWith('<');
 
   if (!contentType.includes('application/json') || looksLikeHtml) {
+    if (res.status === 404) {
+      throw new ApiClientError(
+        'نقطة اتصال الواجهة الخلفية غير موجودة (HTTP 404). تحقق من مسارات الخادم وإعدادات النشر.',
+        {
+          status: 404,
+          code: 'API_NOT_FOUND',
+          isNetworkOrGatewayError: false,
+        }
+      );
+    }
     throw new ApiClientError(
       'استجابة غير متوقعة من الخادم (تعذر الوصول إلى واجهة البيانات JSON).',
       {

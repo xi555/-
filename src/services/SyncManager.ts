@@ -12,7 +12,7 @@ import {
   type SyncOperationLog,
 } from '../db/offlineDb.ts';
 import type { SystemStateBundle } from '../types/itqan.ts';
-import { ApiClientError, apiFetchJson } from '../utils/apiClient.ts';
+import { ApiClientError, apiFetchJson, resolveApiUrl } from '../utils/apiClient.ts';
 
 export interface SyncConflict {
   mutationId: string;
@@ -558,7 +558,7 @@ export class SyncManager {
         const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
         const timer = controller ? setTimeout(() => controller.abort(), this.probeTimeoutMs) : null;
         try {
-          const res = await fetch(this.healthEndpoint, {
+          const res = await fetch(resolveApiUrl(this.healthEndpoint), {
             method: 'GET',
             cache: 'no-store',
             signal: controller?.signal,

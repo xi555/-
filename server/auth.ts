@@ -1,12 +1,12 @@
 import crypto from 'crypto';
 import type { NextFunction, Request, Response } from 'express';
-import type { Database } from 'sql.js';
 import type { PermissionKey, UserRole } from '../src/types/itqan.ts';
+import type { ItqanDb } from './db.ts';
 import { getOrCreateSystemMeta, queryAll, queryOne, runSql } from './db.ts';
 
 let persistedSessionSecret: string | null = null;
 
-export function initSessionSecret(db: Database): string {
+export async function initSessionSecret(db: ItqanDb): Promise<string> {
   const envSecret = (process.env.SESSION_SECRET || '').trim();
   if (envSecret.length >= 16) {
     persistedSessionSecret = envSecret;
@@ -15,7 +15,7 @@ export function initSessionSecret(db: Database): string {
   if (envSecret.length > 0 && envSecret.length < 16) {
     console.warn('[ITQAN Auth] SESSION_SECRET env var is shorter than 16 chars; falling back to 256-bit persisted secret.');
   }
-  persistedSessionSecret = getOrCreateSystemMeta(db, 'session_secret', () =>
+  persistedSessionSecret = await getOrCreateSystemMeta(db, 'session_secret', () =>
     crypto.randomBytes(32).toString('hex')
   );
   return persistedSessionSecret;
@@ -163,8 +163,8 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<UserRole, PermissionKey[]> = {
   student: [],
 };
 
-export function loadUserWithPermissions(db: Database, userId: string): AuthenticatedUser | null {
-  const row = queryOne<{
+export async function loadUserWithPermissions(db: ItqanDb, userId: string): Promise<AuthenticatedUser | null> {
+  const row = await queryOne<{
     id: string;
     national_id: string;
     full_name: string;
@@ -184,7 +184,7 @@ export function loadUserWithPermissions(db: Database, userId: string): Authentic
     return { ...row, permissions: ALL_PERMISSIONS };
   }
 
-  const perms = queryAll<{ permission_key: PermissionKey }>(
+  const perms = await queryAll<{ permission_key: PermissionKey }>(
     db,
     'SELECT permission_key FROM user_permissions WHERE user_id = ?',
     [userId]
@@ -194,7 +194,7 @@ export function loadUserWithPermissions(db: Database, userId: string): Authentic
   return { ...row, permissions: permList };
 }
 
-export function createAuthMiddleware(getDbFn: () => Promise<Database>) {
+export function createAuthMiddleware(getDbFn: () => Promise<ItqanDb>) {
   return async (req: AuthRequest, res: Response, next: NextFunction) => {
     try {
       const authHeader = req.headers.authorization;
@@ -215,7 +215,7 @@ export function createAuthMiddleware(getDbFn: () => Promise<Database>) {
         return;
       }
       const db = await getDbFn();
-      const user = loadUserWithPermissions(db, payload.userId);
+      const user = await loadUserWithPermissions(db, payload.userId);
       if (!user) {
         res.status(401).json({
           error: 'تعذر العثور على الحساب أو انتهت الجلسة',
@@ -253,8 +253,8 @@ export function requirePermission(perm: PermissionKey) {
   };
 }
 
-export function appendAuditLog(
-  db: Database,
+export async function appendAuditLog(
+  db: ItqanDb,
   params: {
     userId: string;
     userName: string;
@@ -266,9 +266,9 @@ export function appendAuditLog(
     afterValue?: string;
     deviceId?: string;
   }
-): void {
+): Promise<void> {
   const now = new Date().toISOString();
-  runSql(
+  await runSql(
     db,
     `INSERT INTO audit_logs (id, user_id, user_name, center_id, action, entity_type, entity_id, before_value, after_value, device_id, sync_status, version, created_at, updated_at, deleted)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'متزامن', 1, ?, ?, 0)`,

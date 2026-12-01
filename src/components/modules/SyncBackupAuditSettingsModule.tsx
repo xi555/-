@@ -2026,11 +2026,13 @@ export const SettingsModule: React.FC = () => {
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
                 <div className="rounded-xl bg-white/80 dark:bg-slate-900/70 p-2.5 border border-slate-200/70 dark:border-slate-800">
-                  <span className="text-slate-500 block">مسار تخزين SQLite:</span>
+                  <span className="text-slate-500 block">نوع قاعدة البيانات:</span>
                   <strong className="text-slate-900 dark:text-white">
-                    {bundle.system_diagnostics.is_custom_data_dir
+                    {bundle.system_diagnostics.storage_mode === 'external_postgres'
+                      ? 'قاعدة بيانات خارجية دائمة (PostgreSQL)'
+                      : bundle.system_diagnostics.is_custom_data_dir
                       ? 'مسار دائم مخصص (ITQAN_DATA_DIR)'
-                      : 'المسار الافتراضي داخل مجلد التطبيق'}
+                      : 'قاعدة البيانات المحلية (SQLite)'}
                   </strong>
                 </div>
                 <div className="rounded-xl bg-white/80 dark:bg-slate-900/70 p-2.5 border border-slate-200/70 dark:border-slate-800">

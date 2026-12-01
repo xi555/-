@@ -162,28 +162,6 @@ interface ItqanContextValue {
 
 const ItqanContext = createContext<ItqanContextValue | null>(null);
 
-const AUTH_TOKEN_STORAGE_KEY = 'itqan_auth_token';
-
-function getStoredAuthToken(): string | null {
-  try {
-    return localStorage.getItem(AUTH_TOKEN_STORAGE_KEY);
-  } catch {
-    return null;
-  }
-}
-
-function setStoredAuthToken(nextToken: string | null): void {
-  try {
-    if (nextToken) {
-      localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, nextToken);
-    } else {
-      localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
-    }
-  } catch {
-    // ignore storage restriction
-  }
-}
-
 export function normalizeNationalId(raw: string): string {
   const arabicIndic = '٠١٢٣٤٥٦٧٨٩';
   const easternIndic = '۰۱۲۳۴۵۶۷۸۹';
@@ -400,7 +378,6 @@ export const ItqanProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   }, [token]);
 
   const logout = useCallback(() => {
-    setStoredAuthToken(null);
     tokenRef.current = null;
     userRef.current = null;
     bundleRef.current = null;
@@ -481,83 +458,80 @@ export const ItqanProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     };
   }, [bundle]);
 
-  // Restore session from local token + /api/auth/me or offline IndexedDB fallback
+  // Restore session from IndexedDB active session vault + /api/auth/me or offline fallback
   useEffect(() => {
     let active = true;
 
     const restoreSession = async () => {
-      const savedToken = getStoredAuthToken();
-
-      if (savedToken === 'local-offline-session') {
-        try {
-          const restored = await restoreActiveOfflineSession();
-          if (restored && active) {
-            setToken('local-offline-session');
-            setUser(restored.user);
-            if (restored.user.center_id) setSelectedCenterFilter(restored.user.center_id);
-            setBundle(restored.bundle || EMPTY_BUNDLE);
-          }
-        } catch {
-          // ignore
-        } finally {
-          if (active) setIsRestoringSession(false);
-        }
-        return;
-      }
-
-      if (savedToken && (typeof navigator === 'undefined' || navigator.onLine)) {
-        try {
-          const me = await apiFetchJson<{ user: UserAccount }>('/api/auth/me', {
-            headers: {
-              Authorization: `Bearer ${savedToken}`,
-            },
-          });
-          if (!active) return;
-
-          if (!me?.user || me.user.status !== 'نشط') {
-            setStoredAuthToken(null);
-            await clearActiveSession().catch(() => {});
-            if (me?.user?.status === 'موقوف') {
-              notifyToast('هذا الحساب موقوف. يرجى مراجعة الإدارة.', 'warning');
-            }
-            if (active) setIsRestoringSession(false);
-            return;
-          }
-
-          const cachedBundle = await loadBundleFromIdb().catch(() => null);
-          if (!active) return;
-
-          tokenRef.current = savedToken;
-          userRef.current = me.user;
-          setToken(savedToken);
-          setUser(me.user);
-          if (me.user.center_id) setSelectedCenterFilter(me.user.center_id);
-          if (cachedBundle && !bundleRef.current) {
-            bundleRef.current = cachedBundle;
-            setBundle(cachedBundle);
-          } else if (!bundleRef.current) {
-            bundleRef.current = EMPTY_BUNDLE;
-            setBundle(EMPTY_BUNDLE);
-          }
-
-          await saveActiveSession(me.user.national_id).catch(() => {});
-          await updateOfflineVaultUserMeta(me.user).catch(() => {});
-          await refreshBundleFromServer(savedToken).catch(() => {});
+      try {
+        const restored = await restoreActiveOfflineSession().catch(() => null);
+        if (!restored || !active) {
           if (active) setIsRestoringSession(false);
           return;
-        } catch (err) {
-          if (err instanceof ApiClientError && (err.status === 401 || err.status === 403)) {
-            setStoredAuthToken(null);
-            await clearActiveSession().catch(() => {});
+        }
+
+        const savedToken = restored.token;
+
+        if (savedToken === 'local-offline-session') {
+          tokenRef.current = 'local-offline-session';
+          userRef.current = restored.user;
+          setToken('local-offline-session');
+          setUser(restored.user);
+          if (restored.user.center_id) setSelectedCenterFilter(restored.user.center_id);
+          setBundle(restored.bundle || EMPTY_BUNDLE);
+          if (active) setIsRestoringSession(false);
+          return;
+        }
+
+        if (savedToken && (typeof navigator === 'undefined' || navigator.onLine)) {
+          try {
+            const me = await apiFetchJson<{ user: UserAccount }>('/api/auth/me', {
+              headers: {
+                Authorization: `Bearer ${savedToken}`,
+              },
+            });
+            if (!active) return;
+
+            if (!me?.user || me.user.status !== 'نشط') {
+              await clearActiveSession().catch(() => {});
+              if (me?.user?.status === 'موقوف') {
+                notifyToast('هذا الحساب موقوف. يرجى مراجعة الإدارة.', 'warning');
+              }
+              if (active) setIsRestoringSession(false);
+              return;
+            }
+
+            const cachedBundle = restored.bundle || (await loadBundleFromIdb().catch(() => null));
+            if (!active) return;
+
+            tokenRef.current = savedToken;
+            userRef.current = me.user;
+            setToken(savedToken);
+            setUser(me.user);
+            if (me.user.center_id) setSelectedCenterFilter(me.user.center_id);
+            if (cachedBundle && !bundleRef.current) {
+              bundleRef.current = cachedBundle;
+              setBundle(cachedBundle);
+            } else if (!bundleRef.current) {
+              bundleRef.current = EMPTY_BUNDLE;
+              setBundle(EMPTY_BUNDLE);
+            }
+
+            await saveActiveSession(me.user.national_id).catch(() => {});
+            await updateOfflineVaultUserMeta(me.user).catch(() => {});
+            await refreshBundleFromServer(savedToken).catch(() => {});
             if (active) setIsRestoringSession(false);
             return;
+          } catch (err) {
+            if (err instanceof ApiClientError && (err.status === 401 || err.status === 403)) {
+              await clearActiveSession().catch(() => {});
+              if (active) setIsRestoringSession(false);
+              return;
+            }
           }
         }
-      }
 
-      try {
-        const restored = await restoreActiveOfflineSession();
-        if (restored && active) {
+        if (active) {
           tokenRef.current = restored.token;
           userRef.current = restored.user;
           setToken(restored.token);
@@ -600,7 +574,6 @@ export const ItqanProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         if (!cached) {
           throw new Error('التطبيق غير مهيأ للعمل دون إنترنت بعد.');
         }
-        setStoredAuthToken(offlineRes.token);
         tokenRef.current = offlineRes.token;
         userRef.current = offlineRes.user;
         setToken(offlineRes.token);
@@ -626,7 +599,6 @@ export const ItqanProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           }),
         });
 
-        setStoredAuthToken(res.token);
         tokenRef.current = res.token;
         userRef.current = res.user;
         setToken(res.token);
@@ -665,7 +637,6 @@ export const ItqanProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         }),
       });
 
-      setStoredAuthToken(res.token);
       tokenRef.current = res.token;
       userRef.current = res.user;
       setToken(res.token);
@@ -673,7 +644,7 @@ export const ItqanProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       await saveOfflineCredential(normNid, payload.password, res.user, res.token);
       await saveActiveSession(normNid);
       await refreshBundleFromServer(res.token);
-      notifyToast('تمت تهيئة منصة إتقان وحفظ البيانات في قاعدة البيانات المحلية بنجاح', 'success');
+      notifyToast('تمت تهيئة منصة إتقان وحفظ البيانات في قاعدة البيانات بنجاح', 'success');
     },
     [notifyToast, refreshBundleFromServer]
   );
@@ -708,7 +679,6 @@ export const ItqanProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       });
       const finalBundle = existingHasData && existingLocal ? existingLocal : builtBundle;
       const localToken = 'local-offline-session';
-      setStoredAuthToken(localToken);
       await saveOfflineCredential(normNid, payload.password, localUser, localToken);
       await saveBundleToIdb(finalBundle);
       await saveActiveSession(normNid);
