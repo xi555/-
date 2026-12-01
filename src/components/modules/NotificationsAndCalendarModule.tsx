@@ -1,14 +1,16 @@
 import React, { useMemo, useState } from 'react';
-import { Bell, CalendarDays, Send } from 'lucide-react';
+import { Bell, CalendarDays, Send, Trash2 } from 'lucide-react';
 import { useItqan } from '../../context/ItqanContext.tsx';
 import type { NotificationItem } from '../../types/itqan.ts';
 import { formatGregorianDate, formatHijriDate } from '../../utils/arabic.ts';
-import { Modal, PageHeader } from '../ui/CommonUI.tsx';
+import { ConfirmDeleteModal, Modal, PageHeader } from '../ui/CommonUI.tsx';
 
 export const NotificationsModule: React.FC = () => {
   const { user, bundle, mutateRecord, hasPermission, notifyToast } = useItqan();
   const canSend = hasPermission('send_notifications');
   const [open, setOpen] = useState(false);
+  const [confirmDeleteNtf, setConfirmDeleteNtf] = useState<NotificationItem | null>(null);
+  const [deletingNtf, setDeletingNtf] = useState(false);
 
   const [form, setForm] = useState({
     target_scope: 'all' as NotificationItem['target_scope'],
@@ -81,21 +83,34 @@ export const NotificationsModule: React.FC = () => {
                   </h3>
                   <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">{n.message}</p>
                 </div>
-                {!isRead && user && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      mutateRecord('notifications', 'upsert', {
-                        id: n.id,
-                        mark_read_only: true,
-                        read_by: [...(n.read_by || []), user.id],
-                      })
-                    }
-                    className="rounded-xl border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800"
-                  >
-                    تأكيد القراءة
-                  </button>
-                )}
+                <div className="flex items-center gap-2 shrink-0">
+                  {!isRead && user && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        mutateRecord('notifications', 'upsert', {
+                          id: n.id,
+                          mark_read_only: true,
+                          read_by: [...(n.read_by || []), user.id],
+                        })
+                      }
+                      className="rounded-xl border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800"
+                    >
+                      تأكيد القراءة
+                    </button>
+                  )}
+                  {canSend && (user?.role === 'super_admin' || n.center_id === user?.center_id) && (
+                    <button
+                      type="button"
+                      data-testid={`delete-notification-${n.id}`}
+                      onClick={() => setConfirmDeleteNtf(n)}
+                      className="p-2 rounded-xl text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30"
+                      title="حذف التعميم"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
           );
@@ -195,6 +210,27 @@ export const NotificationsModule: React.FC = () => {
           </button>
         </form>
       </Modal>
+
+      <ConfirmDeleteModal
+        open={!!confirmDeleteNtf}
+        onClose={() => setConfirmDeleteNtf(null)}
+        onConfirm={async () => {
+          if (!confirmDeleteNtf) return;
+          setDeletingNtf(true);
+          try {
+            await mutateRecord('notifications', 'delete', confirmDeleteNtf);
+            notifyToast(`تم حذف التعميم «${confirmDeleteNtf.title}»`, 'info');
+            setConfirmDeleteNtf(null);
+          } finally {
+            setDeletingNtf(false);
+          }
+        }}
+        title="تأكيد حذف التعميم"
+        itemName={confirmDeleteNtf?.title}
+        description="سيتم حذف هذا التعميم أو الإشعار من جميع حسابات المركز."
+        busy={deletingNtf}
+        confirmTestId="confirm-delete-notification-btn"
+      />
     </div>
   );
 };

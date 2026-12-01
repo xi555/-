@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { Eye, EyeOff, Fingerprint, KeyRound, Lock, ShieldCheck, Wifi, WifiOff } from 'lucide-react';
+import { Eye, EyeOff, Fingerprint, KeyRound, Lock, ShieldCheck, UserCheck, Wifi, WifiOff } from 'lucide-react';
 import { useItqan } from '../../context/ItqanContext.tsx';
-import { getOfflineMeta } from '../../db/offlineDb.ts';
+import { getOfflineMeta, getSavedOfflineProfiles, loadBundleFromIdb } from '../../db/offlineDb.ts';
+import type { UserAccount } from '../../types/itqan.ts';
 import { apiFetchJson } from '../../utils/apiClient.ts';
 import { BrandMark, Modal, PWAInstallButton } from '../ui/CommonUI.tsx';
 
@@ -11,6 +12,10 @@ export const AuthPortal: React.FC = () => {
   const [needsSetup, setNeedsSetup] = useState<boolean | null>(null);
   const [serverUnreachable, setServerUnreachable] = useState(false);
   const [offlineReady, setOfflineReady] = useState(false);
+  const [savedProfiles, setSavedProfiles] = useState<UserAccount[]>([]);
+  const [hasPreservedLocalBundle, setHasPreservedLocalBundle] = useState(false);
+  const [preferExistingLogin, setPreferExistingLogin] = useState(false);
+  const [localSetupMode, setLocalSetupMode] = useState(false);
 
   // Login fields
   const [nationalId, setNationalId] = useState<string>(() => {
@@ -31,7 +36,7 @@ export const AuthPortal: React.FC = () => {
   const [setupNid, setSetupNid] = useState('');
   const [setupPhone, setSetupPhone] = useState('');
   const [setupPwd, setSetupPwd] = useState('');
-  const [seedPreview, setSeedPreview] = useState(true);
+  const [seedPreview, setSeedPreview] = useState(false);
   const [previewTempPwd, setPreviewTempPwd] = useState('');
 
   // Forced password change
@@ -47,28 +52,62 @@ export const AuthPortal: React.FC = () => {
   // Biometric support
   const [biometricSupported, setBiometricSupported] = useState(false);
 
+  const refreshBootstrapStatus = async () => {
+    if (!isOnline) {
+      setNeedsSetup(false);
+      setServerUnreachable(false);
+      return;
+    }
+    try {
+      const status = await apiFetchJson<{ needsSetup: boolean }>('/api/auth/status');
+      setNeedsSetup(Boolean(status.needsSetup));
+      setServerUnreachable(false);
+      setLocalSetupMode(false);
+    } catch {
+      setNeedsSetup(false);
+      setServerUnreachable(true);
+    }
+  };
+
   useEffect(() => {
     getOfflineMeta().then((m) => setOfflineReady(m.offlineReady));
+    getSavedOfflineProfiles()
+      .then((profiles) => {
+        setSavedProfiles(profiles);
+        if (profiles.length === 1 && !nationalId) {
+          setNationalId(profiles[0].national_id);
+        }
+        if (profiles.length > 0 && !setupName && !setupNid) {
+          const sa = profiles.find((p) => p.role === 'super_admin') || profiles[0];
+          setSetupName(sa.full_name);
+          setSetupNid(sa.national_id);
+          setSetupPhone(sa.phone || '');
+        }
+      })
+      .catch(() => setSavedProfiles([]));
+
+    loadBundleFromIdb()
+      .then((cached) => {
+        const hasData = Boolean(
+          cached &&
+            ((cached.centers?.length || 0) > 0 ||
+              (cached.students?.length || 0) > 0 ||
+              (cached.certificates?.length || 0) > 0)
+        );
+        setHasPreservedLocalBundle(hasData);
+        if (hasData) {
+          setSeedPreview(false);
+        }
+      })
+      .catch(() => setHasPreservedLocalBundle(false));
+
     if (window.PublicKeyCredential) {
       window.PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable?.()
         .then((avail) => setBiometricSupported(avail))
         .catch(() => setBiometricSupported(false));
     }
 
-    if (isOnline) {
-      apiFetchJson<{ needsSetup: boolean }>('/api/auth/status')
-        .then((d) => {
-          setNeedsSetup(Boolean(d.needsSetup));
-          setServerUnreachable(false);
-        })
-        .catch(() => {
-          setNeedsSetup(false);
-          setServerUnreachable(true);
-        });
-    } else {
-      setNeedsSetup(false);
-      setServerUnreachable(false);
-    }
+    void refreshBootstrapStatus();
   }, [isOnline]);
 
   const handleLogin = async (e: React.FormEvent) => {
@@ -87,6 +126,10 @@ export const AuthPortal: React.FC = () => {
   const handleSetup = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
+    if (!isOnline || serverUnreachable) {
+      setErrorMsg('لا يُسمح بإنشاء حسابات جديدة دون اتصال بالإنترنت. يرجى الاتصال بالإنترنت لإتمام التهيئة.');
+      return;
+    }
     setSubmitting(true);
     try {
       await setupSystem({
@@ -150,14 +193,29 @@ export const AuthPortal: React.FC = () => {
 
   const handleRecoverSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isOnline || serverUnreachable) {
+      setRecoverStatus('تعذر إرسال طلب استعادة الحساب أثناء عدم الاتصال بالخادم المحلي. يرجى المحاولة عند توفر الاتصال.');
+      return;
+    }
+    const cleanNid = recoverNid.trim();
+    if (!cleanNid) {
+      setRecoverStatus('يرجى إدخال رقم الهوية أولًا.');
+      return;
+    }
     try {
-      const data = await apiFetchJson<{ ok: boolean; message?: string }>('/api/auth/recover', {
+      const res = await apiFetchJson<{ ok: boolean; message: string }>('/api/auth/recover', {
         method: 'POST',
-        body: JSON.stringify({ national_id: recoverNid, note: recoverNote }),
+        body: JSON.stringify({
+          national_id: cleanNid,
+          note: recoverNote.trim(),
+        }),
       });
-      setRecoverStatus(data.message || 'تم إرسال الطلب للإدارة');
+      setRecoverStatus(
+        res.message ||
+          `تم تسجيل طلب الاستعادة لرقم الهوية (${cleanNid}). يُرجى التواصل مع مسؤول المركز أو مسؤول النظام العام لتعيين كلمة مرور مؤقتة جديدة لك.`
+      );
     } catch (err) {
-      setRecoverStatus(err instanceof Error ? err.message : 'تعذر إرسال الطلب أثناء عدم الاتصال بالإنترنت');
+      setRecoverStatus(err instanceof Error ? err.message : 'تعذر إرسال طلب الاستعادة');
     }
   };
 
@@ -249,7 +307,7 @@ export const AuthPortal: React.FC = () => {
             <BrandMark size={48} />
             <div>
               <h1 className="text-xl font-bold text-slate-900 dark:text-white">
-                {needsSetup ? 'التهيئة الأولى لمنصة إتقان' : 'بوابة الدخول الموحدة'}
+                {needsSetup || localSetupMode ? 'التهيئة الأولى لمنصة إتقان' : 'بوابة الدخول الموحدة'}
               </h1>
               <p className="text-xs text-slate-500 dark:text-slate-400">
                 إتقان | ITQAN — نحو جيل قرآني متميز
@@ -257,15 +315,37 @@ export const AuthPortal: React.FC = () => {
             </div>
           </div>
 
-          {!isOnline && !offlineReady && (
-            <div className="mb-4 rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 p-3 text-xs text-amber-800 dark:text-amber-300 leading-relaxed">
-              لم يكتمل تجهيز التطبيق للعمل دون اتصال على هذا الجهاز بعد. يرجى الاتصال بالإنترنت لتسجيل الدخول الأول ومزامنة قاعدة البيانات المحلية.
+          {(!isOnline || serverUnreachable) && !offlineReady && (
+            <div className="mb-4 rounded-2xl border border-amber-200 dark:border-amber-800 bg-amber-50/80 dark:bg-amber-950/30 p-3.5 text-xs text-amber-900 dark:text-amber-200 leading-relaxed">
+              لا يُسمح بإنشاء حسابات جديدة دون اتصال بالإنترنت. يرجى الاتصال بالإنترنت لتسجيل الدخول للمرة الأولى على هذا الجهاز، وبعدها يمكنك العمل والدخول دون إنترنت في أي وقت.
             </div>
           )}
 
-          {isOnline && serverUnreachable && (
-            <div className="mb-4 rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 p-3 text-xs text-amber-800 dark:text-amber-300 leading-relaxed">
-              تعذر التواصل مع خادم البيانات حاليًا. {offlineReady ? 'يمكنك تسجيل الدخول بالوضع المحلي إذا سبق لك الدخول على هذا الجهاز.' : 'يرجى التحقق من تشغيل الخادم ثم إعادة المحاولة.'}
+          {(!isOnline || serverUnreachable) && offlineReady && savedProfiles.length > 0 && !localSetupMode && !needsSetup && (
+            <div className="mb-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/60 p-3 space-y-2">
+              <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                <UserCheck className="w-3.5 h-3.5 text-[#064E3B] dark:text-emerald-400" />
+                <span>الحسابات المحفوظة للعمل دون إنترنت:</span>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {savedProfiles.map((prof) => {
+                  const selected = nationalId === prof.national_id;
+                  return (
+                    <button
+                      key={prof.id}
+                      type="button"
+                      onClick={() => setNationalId(prof.national_id)}
+                      className={`rounded-lg px-2.5 py-1.5 text-[11px] font-semibold border transition-colors ${
+                        selected
+                          ? 'border-[#064E3B] bg-[#064E3B] text-white'
+                          : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:border-emerald-400'
+                      }`}
+                    >
+                      {prof.full_name} (<span className="font-mono-num">{prof.national_id}</span>)
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           )}
 
@@ -275,10 +355,45 @@ export const AuthPortal: React.FC = () => {
             </div>
           )}
 
-          {needsSetup ? (
+          {(needsSetup && !preferExistingLogin) || localSetupMode ? (
             <form onSubmit={handleSetup} className="space-y-4">
-              <div className="rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900 p-3 text-xs text-emerald-900 dark:text-emerald-200 leading-relaxed">
-                أنشئ حساب <strong>مسؤول النظام العام (Super Admin)</strong> لبدء تشغيل المنصة. يُحفظ الحساب بتشفير آمن دون كلمات مرور ثابتة.
+              {needsSetup && (savedProfiles.length > 0 || hasPreservedLocalBundle) && (
+                <div className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50/80 dark:bg-amber-950/30 p-3 text-xs text-amber-900 dark:text-amber-200 space-y-2">
+                  <p className="font-bold">تم رصد بيانات وحسابات محفوظة على هذا الجهاز من قبل التحديث</p>
+                  <p className="leading-relaxed">
+                    لن يتم حذف أي بيانات مضافة. يمكنك تسجيل الدخول مباشرة بحسابك السابق لاستعادة ومزامنة جميع بياناتك تلقائيًا.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPreferExistingLogin(true);
+                      setLocalSetupMode(false);
+                      setErrorMsg(null);
+                    }}
+                    className="rounded-lg bg-[#064E3B] px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-[#053d2e]"
+                  >
+                    تسجيل الدخول بحسابي المحفوظ واستعادة البيانات
+                  </button>
+                </div>
+              )}
+              <div className="rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900 p-3 text-xs text-emerald-900 dark:text-emerald-200 leading-relaxed flex items-start justify-between gap-2">
+                <span>
+                  {localSetupMode
+                    ? 'أنشئ حساب مسؤول النظام المحلي لتشغيل جميع أقسام المنصة على هذا الجهاز دون إنترنت (يُحفظ في IndexedDB).'
+                    : 'أنشئ حساب مسؤول النظام العام (Super Admin) لبدء تشغيل المنصة. يُحفظ الحساب بتشفير آمن دون كلمات مرور ثابتة.'}
+                </span>
+                {localSetupMode && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLocalSetupMode(false);
+                      setErrorMsg(null);
+                    }}
+                    className="shrink-0 text-[11px] font-semibold underline text-[#064E3B] dark:text-emerald-300"
+                  >
+                    رجوع
+                  </button>
+                )}
               </div>
               <div>
                 <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
@@ -355,7 +470,7 @@ export const AuthPortal: React.FC = () => {
                 </span>
               </label>
 
-              {seedPreview && (
+              {seedPreview && !localSetupMode && (
                 <div>
                   <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
                     كلمة مرور مؤقتة لحسابات المعاينة (اختياري — تُطلب تغييرها عند الدخول)
@@ -376,7 +491,13 @@ export const AuthPortal: React.FC = () => {
                 className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[#064E3B] py-3 text-sm font-semibold text-white hover:bg-[#053d2e] transition-colors disabled:opacity-50"
               >
                 <ShieldCheck className="w-4 h-4" />
-                <span>{submitting ? 'جاري التهيئة...' : 'تفعيل النظام والدخول'}</span>
+                <span>
+                  {submitting
+                    ? 'جاري التهيئة...'
+                    : localSetupMode
+                      ? 'بدء العمل المحلي دون إنترنت'
+                      : 'تفعيل النظام والدخول'}
+                </span>
               </button>
             </form>
           ) : (
@@ -429,7 +550,7 @@ export const AuthPortal: React.FC = () => {
                     onChange={(e) => setRememberLogin(e.target.checked)}
                     className="rounded border-slate-300 text-[#064E3B] focus:ring-[#064E3B]"
                   />
-                  <span>تذكر رقم الهوية</span>
+                  <span>تذكر بيانات الدخول</span>
                 </label>
 
                 <button

@@ -1,20 +1,40 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
+  Calendar,
   CheckCircle2,
+  CloudOff,
+  Database,
   Download,
   Eye,
   EyeOff,
   FileSpreadsheet,
   FileText,
+  HardDriveDownload,
   Printer,
+  Trash2,
   Upload,
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import { useItqan } from '../../context/ItqanContext.tsx';
-import { computeStudentQuranProgress, getSurahByNumber } from '../../data/quranSurahs.ts';
+import {
+  aggregateMemorizedPages,
+  computeStudentQuranProgress,
+  formatPagesCount,
+  getRecitationMemorizedPages,
+  getSurahByNumber,
+} from '../../data/quranSurahs.ts';
+import {
+  clearOfflineReportsCache,
+  getOfflineReportsCache,
+  getWeeklyPackMeta,
+  saveOfflineReportsCache,
+  saveWeeklyPackMeta,
+  type CachedOfflineReport,
+  type WeeklyReportsPackMeta,
+} from '../../db/offlineDb.ts';
 import type { Student, Teacher } from '../../types/itqan.ts';
 import {
   arabicIncludes,
@@ -28,6 +48,7 @@ import {
   exportToCsv,
   exportToExcel,
 } from '../../utils/exportTools.ts';
+import { buildOfflineWeeklyReportsPack } from '../../utils/offlineReportsPack.ts';
 import { EmptyState, PageHeader } from '../ui/CommonUI.tsx';
 
 type ReportTypeId =
@@ -78,7 +99,7 @@ interface ReportDataset {
 }
 
 export const ReportsModule: React.FC = () => {
-  const { user, bundle, selectedCenterFilter, hasPermission, logAuditClient, notifyToast } = useItqan();
+  const { user, bundle, isOnline, selectedCenterFilter, hasPermission, logAuditClient, notifyToast } = useItqan();
   const canExport = hasPermission('export_reports');
 
   const [reportType, setReportType] = useState<ReportTypeId>('students');
@@ -96,6 +117,13 @@ export const ReportsModule: React.FC = () => {
   const [signaturesText, setSignaturesText] = useState<string>('المشرف التربوي | مدير المركز | الاعتماد العام');
   const [selectedColsByType, setSelectedColsByType] = useState<Record<string, string[]>>({});
   const [exportingPdf, setExportingPdf] = useState(false);
+
+  // Offline Browsing Mode & IndexedDB Daily/Weekly Cache
+  const [offlineBrowseMode, setOfflineBrowseMode] = useState<boolean>(false);
+  const [cachedReports, setCachedReports] = useState<CachedOfflineReport[]>([]);
+  const [weeklyMeta, setWeeklyMeta] = useState<WeeklyReportsPackMeta | null>(null);
+  const [selectedCachedId, setSelectedCachedId] = useState<string>('');
+  const [downloadingPack, setDownloadingPack] = useState<boolean>(false);
 
   const centerMap = useMemo(() => new Map((bundle?.centers || []).map((c) => [c.id, c])), [bundle?.centers]);
   const circleMap = useMemo(() => new Map((bundle?.circles || []).map((c) => [c.id, c])), [bundle?.circles]);
@@ -131,7 +159,9 @@ export const ReportsModule: React.FC = () => {
           const stCount = bundle.students.filter((s) => s.center_id === c.id).length;
           const trCount = bundle.teachers.filter((t) => t.center_id === c.id).length;
           const cirCount = bundle.circles.filter((ci) => ci.center_id === c.id).length;
-          const recCount = bundle.recitations.filter((r) => r.center_id === c.id && matchDate(r.date)).length;
+          const recRows = bundle.recitations.filter((r) => r.center_id === c.id && matchDate(r.date));
+          const allPages = aggregateMemorizedPages(bundle.recitations.filter((r) => r.center_id === c.id));
+          const rangePages = aggregateMemorizedPages(recRows);
           return {
             'رمز المركز': c.code,
             'اسم المركز': c.name,
@@ -141,13 +171,15 @@ export const ReportsModule: React.FC = () => {
             'الحلقات': cirCount,
             'المحفظون': trCount,
             'الطلاب': stCount,
-            'سجلات التسميع': recCount,
+            'سجلات التسميع': recRows.length,
+            'صفحات الحفظ اليوم': formatPagesCount(allPages.todayPages),
+            'إجمالي صفحات الحفظ': formatPagesCount(fromDate || toDate ? rangePages.totalPages : allPages.totalPages),
             'الحالة': c.status,
           };
         });
         return {
           title: 'التقرير العام للمراكز',
-          allColumns: ['رمز المركز', 'اسم المركز', 'المحافظة', 'المدير', 'الجوال', 'الحلقات', 'المحفظون', 'الطلاب', 'سجلات التسميع', 'الحالة'],
+          allColumns: ['رمز المركز', 'اسم المركز', 'المحافظة', 'المدير', 'الجوال', 'الحلقات', 'المحفظون', 'الطلاب', 'سجلات التسميع', 'صفحات الحفظ اليوم', 'إجمالي صفحات الحفظ', 'الحالة'],
           rows,
         };
       }
@@ -161,12 +193,15 @@ export const ReportsModule: React.FC = () => {
           const att = bundle.attendance_records.filter((a) => a.center_id === c.id && matchDate(a.date));
           const attRate = att.length ? Math.round((att.filter((a) => a.status === 'حاضر' || a.status === 'متأخر').length / att.length) * 100) : 0;
           const certs = bundle.certificates.filter((ct) => ct.center_id === c.id && matchDate(ct.issue_date)).length;
+          const pagesStats = aggregateMemorizedPages(bundle.recitations.filter((r) => r.center_id === c.id));
           return {
             'المركز': c.name,
             'الجهة المشرفة': c.supervising_body,
             'العنوان': c.address,
             'الطلاب المنتظمون': regular,
             'الطلاب المنقطعون': dropouts,
+            'صفحات الحفظ اليوم': formatPagesCount(pagesStats.todayPages),
+            'إجمالي صفحات الحفظ': formatPagesCount(pagesStats.totalPages),
             'نسبة الحضور %': attRate,
             'الاختبارات': bundle.exams.filter((e) => e.center_id === c.id).length,
             'الشهادات الصادرة': certs,
@@ -175,7 +210,7 @@ export const ReportsModule: React.FC = () => {
         });
         return {
           title: 'تقرير المركز التفصيلي',
-          allColumns: ['المركز', 'الجهة المشرفة', 'العنوان', 'الطلاب المنتظمون', 'الطلاب المنقطعون', 'نسبة الحضور %', 'الاختبارات', 'الشهادات الصادرة', 'الحالة'],
+          allColumns: ['المركز', 'الجهة المشرفة', 'العنوان', 'الطلاب المنتظمون', 'الطلاب المنقطعون', 'صفحات الحفظ اليوم', 'إجمالي صفحات الحفظ', 'نسبة الحضور %', 'الاختبارات', 'الشهادات الصادرة', 'الحالة'],
           rows,
         };
       }
@@ -256,22 +291,27 @@ export const ReportsModule: React.FC = () => {
           .filter((c) => circleId === 'all' || c.id === circleId)
           .filter((c) => teacherId === 'all' || c.teacher_id === teacherId)
           .filter((c) => statusFilter === 'all' || c.status === statusFilter)
-          .map((c) => ({
-            'الرمز': c.code,
-            'اسم الحلقة': c.name,
-            'المركز': centerMap.get(c.center_id)?.name || '—',
-            'المحفظ': c.teacher_id ? teacherMap.get(c.teacher_id)?.full_name || '—' : '—',
-            'الفئة العمرية': c.age_group,
-            'المستوى': c.quran_level,
-            'أيام العمل': (c.work_days || []).join('، '),
-            'الوقت': `${c.start_time} - ${c.end_time}`,
-            'عدد الطلاب': bundle.students.filter((s) => s.circle_id === c.id).length,
-            'السعة': c.max_capacity,
-            'الحالة': c.status,
-          }));
+          .map((c) => {
+            const pagesStats = aggregateMemorizedPages(bundle.recitations.filter((r) => r.circle_id === c.id));
+            return {
+              'الرمز': c.code,
+              'اسم الحلقة': c.name,
+              'المركز': centerMap.get(c.center_id)?.name || '—',
+              'المحفظ': c.teacher_id ? teacherMap.get(c.teacher_id)?.full_name || '—' : '—',
+              'الفئة العمرية': c.age_group,
+              'المستوى': c.quran_level,
+              'أيام العمل': (c.work_days || []).join('، '),
+              'الوقت': `${c.start_time} - ${c.end_time}`,
+              'عدد الطلاب': bundle.students.filter((s) => s.circle_id === c.id).length,
+              'السعة': c.max_capacity,
+              'صفحات الحفظ اليوم': formatPagesCount(pagesStats.todayPages),
+              'إجمالي صفحات الحفظ': formatPagesCount(pagesStats.totalPages),
+              'الحالة': c.status,
+            };
+          });
         return {
           title: 'كشوف الحلقات',
-          allColumns: ['الرمز', 'اسم الحلقة', 'المركز', 'المحفظ', 'الفئة العمرية', 'المستوى', 'أيام العمل', 'الوقت', 'عدد الطلاب', 'السعة', 'الحالة'],
+          allColumns: ['الرمز', 'اسم الحلقة', 'المركز', 'المحفظ', 'الفئة العمرية', 'المستوى', 'أيام العمل', 'الوقت', 'عدد الطلاب', 'السعة', 'صفحات الحفظ اليوم', 'إجمالي صفحات الحفظ', 'الحالة'],
           rows,
         };
       }
@@ -341,6 +381,7 @@ export const ReportsModule: React.FC = () => {
               'النوع': r.type,
               'السورة': surah?.nameAr || String(r.surah_number),
               'الآيات': `${r.from_ayah} - ${r.to_ayah}`,
+              'صفحات الحفظ': formatPagesCount(getRecitationMemorizedPages(r)),
               'درجة الحفظ': r.mem_score,
               'درجة التجويد': r.tajweed_score,
               'التقدير': r.rating,
@@ -348,7 +389,7 @@ export const ReportsModule: React.FC = () => {
           });
         return {
           title: 'تقرير التسميع اليومي',
-          allColumns: ['التاريخ', 'الطالب', 'الحلقة', 'النوع', 'السورة', 'الآيات', 'درجة الحفظ', 'درجة التجويد', 'التقدير'],
+          allColumns: ['التاريخ', 'الطالب', 'الحلقة', 'النوع', 'السورة', 'الآيات', 'صفحات الحفظ', 'درجة الحفظ', 'درجة التجويد', 'التقدير'],
           rows,
         };
       }
@@ -366,12 +407,13 @@ export const ReportsModule: React.FC = () => {
             'من آية': r.from_ayah,
             'إلى آية': r.to_ayah,
             'عدد الآيات': Math.max(0, r.to_ayah - r.from_ayah + 1),
+            'صفحات الحفظ': formatPagesCount(getRecitationMemorizedPages(r)),
             'التاريخ': r.date,
             'التقدير': r.rating,
           }));
         return {
           title: 'تقرير الحفظ والمراجعة',
-          allColumns: ['الطالب', 'التصنيف', 'النوع التفصيلي', 'السورة', 'من آية', 'إلى آية', 'عدد الآيات', 'التاريخ', 'التقدير'],
+          allColumns: ['الطالب', 'التصنيف', 'النوع التفصيلي', 'السورة', 'من آية', 'إلى آية', 'عدد الآيات', 'صفحات الحفظ', 'التاريخ', 'التقدير'],
           rows,
         };
       }
@@ -387,15 +429,16 @@ export const ReportsModule: React.FC = () => {
               'اسم الطالب': s.full_name,
               'المركز': centerMap.get(s.center_id)?.name || '—',
               'الآيات المحفوظة (دون تكرار)': p.uniqueAyahsMemorized,
+              'صفحات الحفظ اليوم': formatPagesCount(p.todayPagesMemorized),
+              'إجمالي صفحات الحفظ': formatPagesCount(p.totalPagesMemorized),
               'الأجزاء المكتملة': p.completedJuzs.length,
               'نسبة الإنجاز %': p.completionPercent,
-              'الصفحات المنجزة (تقديري)': Math.round(p.uniqueAyahsMemorized / 15),
               'مستوى المراجعة': p.reviewLevel,
             };
           });
         return {
           title: 'تقرير الإنجاز القرآني التراكمي',
-          allColumns: ['اسم الطالب', 'المركز', 'الآيات المحفوظة (دون تكرار)', 'الأجزاء المكتملة', 'نسبة الإنجاز %', 'الصفحات المنجزة (تقديري)', 'مستوى المراجعة'],
+          allColumns: ['اسم الطالب', 'المركز', 'الآيات المحفوظة (دون تكرار)', 'صفحات الحفظ اليوم', 'إجمالي صفحات الحفظ', 'الأجزاء المكتملة', 'نسبة الإنجاز %', 'مستوى المراجعة'],
           rows,
         };
       }
@@ -538,12 +581,16 @@ export const ReportsModule: React.FC = () => {
       case 'monthly_annual': {
         const rows = bundle.centers.filter((c) => matchCenter(c.id)).map((c) => {
           const rec = bundle.recitations.filter((r) => r.center_id === c.id && matchDate(r.date));
+          const allPages = aggregateMemorizedPages(bundle.recitations.filter((r) => r.center_id === c.id));
+          const rangePages = aggregateMemorizedPages(rec);
           const att = bundle.attendance_records.filter((a) => a.center_id === c.id && matchDate(a.date));
           const exams = bundle.exam_results.filter((e) => e.center_id === c.id);
           return {
             'المركز': c.name,
             'إجمالي الطلاب': bundle.students.filter((s) => s.center_id === c.id).length,
             'جلسات التسميع': rec.length,
+            'صفحات الحفظ اليوم': formatPagesCount(allPages.todayPages),
+            'إجمالي صفحات الحفظ': formatPagesCount(fromDate || toDate ? rangePages.totalPages : allPages.totalPages),
             'آيات الحفظ الجديد': rec.filter((r) => r.type === 'حفظ جديد').reduce((s, r) => s + Math.max(0, r.to_ayah - r.from_ayah + 1), 0),
             'آيات المراجعة': rec.filter((r) => r.type !== 'حفظ جديد').reduce((s, r) => s + Math.max(0, r.to_ayah - r.from_ayah + 1), 0),
             'سجلات الحضور': att.filter((a) => a.status === 'حاضر' || a.status === 'متأخر').length,
@@ -555,30 +602,179 @@ export const ReportsModule: React.FC = () => {
         });
         return {
           title: 'التقرير الدوري الشامل (الشهري / السنوي)',
-          allColumns: ['المركز', 'إجمالي الطلاب', 'جلسات التسميع', 'آيات الحفظ الجديد', 'آيات المراجعة', 'سجلات الحضور', 'سجلات الغياب', 'ناجحو الاختبارات', 'الشهادات', 'الأنشطة'],
+          allColumns: ['المركز', 'إجمالي الطلاب', 'جلسات التسميع', 'صفحات الحفظ اليوم', 'إجمالي صفحات الحفظ', 'آيات الحفظ الجديد', 'آيات المراجعة', 'سجلات الحضور', 'سجلات الغياب', 'ناجحو الاختبارات', 'الشهادات', 'الأنشطة'],
           rows,
         };
       }
     }
   }, [bundle, reportType, centerId, circleId, teacherId, studentId, statusFilter, fromDate, toDate, maskSensitive, centerMap, circleMap, teacherMap, studentMap, examMap]);
 
+  // Load saved IndexedDB reports & auto-cache daily attendance & recitation reports
+  useEffect(() => {
+    let cancelled = false;
+    void Promise.all([getOfflineReportsCache(), getWeeklyPackMeta()])
+      .then(([items, meta]) => {
+        if (cancelled) return;
+        setCachedReports(items);
+        setWeeklyMeta(meta);
+        if (items.length > 0 && !selectedCachedId) {
+          setSelectedCachedId(items[0].id);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedCachedId]);
+
+  useEffect(() => {
+    if (!bundle) return;
+    const today = new Date().toISOString().slice(0, 10);
+    const nowIso = new Date().toISOString();
+
+    const todayAttRows = bundle.attendance_records
+      .filter((a) => (centerId === 'all' || a.center_id === centerId) && a.date.slice(0, 10) === today)
+      .map((a) => ({
+        'التاريخ': a.date,
+        'الطالب': studentMap.get(a.student_id)?.full_name || '—',
+        'المركز': centerMap.get(a.center_id)?.name || '—',
+        'الحلقة': circleMap.get(a.circle_id)?.name || '—',
+        'الحالة': a.status,
+        'السبب / الملاحظة': a.reason || '—',
+      }));
+
+    const todayRecRows = bundle.recitations
+      .filter((r) => (centerId === 'all' || r.center_id === centerId) && r.date.slice(0, 10) === today)
+      .map((r) => ({
+        'التاريخ': r.date,
+        'الطالب': studentMap.get(r.student_id)?.full_name || '—',
+        'الحلقة': circleMap.get(r.circle_id)?.name || '—',
+        'النوع': r.type,
+        'السورة': getSurahByNumber(r.surah_number)?.nameAr || String(r.surah_number),
+        'الآيات': `${r.from_ayah} - ${r.to_ayah}`,
+        'صفحات الحفظ': formatPagesCount(getRecitationMemorizedPages(r)),
+        'درجة الحفظ': r.mem_score,
+        'درجة التجويد': r.tajweed_score,
+        'التقدير': r.rating,
+      }));
+
+    const dailySnapshots: CachedOfflineReport[] = [
+      {
+        id: `daily-auto-attendance-${centerId}-${today}`,
+        report_type: 'attendance',
+        title: `التقرير اليومي للحضور والغياب (${today})`,
+        date: today,
+        date_from: today,
+        date_to: today,
+        columns: ['التاريخ', 'الطالب', 'المركز', 'الحلقة', 'الحالة', 'السبب / الملاحظة'],
+        rows: todayAttRows,
+        source_mode: 'daily_auto',
+        cached_at: nowIso,
+      },
+      {
+        id: `daily-auto-recitations-${centerId}-${today}`,
+        report_type: 'recitations',
+        title: `التقرير اليومي للتسميع (${today})`,
+        date: today,
+        date_from: today,
+        date_to: today,
+        columns: ['التاريخ', 'الطالب', 'الحلقة', 'النوع', 'السورة', 'الآيات', 'صفحات الحفظ', 'درجة الحفظ', 'درجة التجويد', 'التقدير'],
+        rows: todayRecRows,
+        source_mode: 'daily_auto',
+        cached_at: nowIso,
+      },
+    ];
+
+    void saveOfflineReportsCache(dailySnapshots)
+      .then(() => getOfflineReportsCache())
+      .then((all) => {
+        setCachedReports(all);
+        if (!selectedCachedId && all.length > 0) {
+          setSelectedCachedId(all[0].id);
+        }
+      })
+      .catch(() => {});
+  }, [bundle, centerId, centerMap, circleMap, studentMap, selectedCachedId]);
+
+  const activeCachedReport = useMemo(() => {
+    if (cachedReports.length === 0) return null;
+    return cachedReports.find((r) => r.id === selectedCachedId) || cachedReports[0];
+  }, [cachedReports, selectedCachedId]);
+
+  const effectiveDataset: ReportDataset = useMemo(() => {
+    if (offlineBrowseMode && activeCachedReport) {
+      return {
+        title: activeCachedReport.title,
+        allColumns: activeCachedReport.columns,
+        rows: activeCachedReport.rows,
+      };
+    }
+    return dataset;
+  }, [offlineBrowseMode, activeCachedReport, dataset]);
+
   const activeColumns = useMemo(() => {
+    if (offlineBrowseMode && activeCachedReport) {
+      return activeCachedReport.columns;
+    }
     const saved = selectedColsByType[reportType];
     if (saved && saved.length > 0) {
-      return saved.filter((c) => dataset.allColumns.includes(c));
+      return saved.filter((c) => effectiveDataset.allColumns.includes(c));
     }
-    return dataset.allColumns;
-  }, [selectedColsByType, reportType, dataset.allColumns]);
+    return effectiveDataset.allColumns;
+  }, [offlineBrowseMode, activeCachedReport, selectedColsByType, reportType, effectiveDataset.allColumns]);
 
   const filteredRowsForExport = useMemo(() => {
-    return dataset.rows.map((r) => {
+    return effectiveDataset.rows.map((r) => {
       const out: Record<string, string | number> = {};
       for (const col of activeColumns) {
         out[col] = r[col] ?? '—';
       }
       return out;
     });
-  }, [dataset.rows, activeColumns]);
+  }, [effectiveDataset.rows, activeColumns]);
+
+  const handleDownloadWeeklyPack = async () => {
+    if (!bundle) return;
+    setDownloadingPack(true);
+    try {
+      const { reports, meta } = buildOfflineWeeklyReportsPack(bundle, {
+        centerId,
+        maskSensitive,
+      });
+      await saveOfflineReportsCache(reports);
+      await saveWeeklyPackMeta(meta);
+      const updated = await getOfflineReportsCache();
+      setCachedReports(updated);
+      setWeeklyMeta(meta);
+      if (reports.length > 0) {
+        setSelectedCachedId(reports[0].id);
+      }
+      setOfflineBrowseMode(true);
+      await logAuditClient(
+        'تنزيل حزمة تقارير الأسبوع الماضي للعمل دون إنترنت',
+        'report',
+        'weekly_offline_pack',
+        `${meta.reportCount} تقارير (${meta.fromDate} - ${meta.toDate})`
+      );
+      notifyToast(
+        `تم حفظ ${meta.reportCount} تقريرًا للأسبوع الماضي (${meta.fromDate} إلى ${meta.toDate}) في IndexedDB بنجاح`,
+        'success'
+      );
+    } catch {
+      notifyToast('تعذر حفظ حزمة التقارير محليًا', 'error');
+    } finally {
+      setDownloadingPack(false);
+    }
+  };
+
+  const handleClearOfflineReports = async () => {
+    await clearOfflineReportsCache();
+    setCachedReports([]);
+    setWeeklyMeta(null);
+    setSelectedCachedId('');
+    setOfflineBrowseMode(false);
+    notifyToast('تم مسح ذاكرة التقارير المحفوظة محليًا', 'info');
+  };
 
   const toggleColumn = (col: string) => {
     setSelectedColsByType((prev) => {
@@ -606,15 +802,19 @@ export const ReportsModule: React.FC = () => {
 
   const handleExportExcel = async () => {
     if (!canExport || filteredRowsForExport.length === 0) return;
-    exportToExcel(filteredRowsForExport, dataset.title, `itqan-${reportType}-${new Date().toISOString().slice(0, 10)}.xlsx`);
-    await logAuditClient('تصدير تقرير Excel', 'report', reportType, `${dataset.title} (${filteredRowsForExport.length} سجل)`);
+    exportToExcel(
+      filteredRowsForExport,
+      effectiveDataset.title,
+      `itqan-${offlineBrowseMode ? 'offline-' : ''}${reportType}-${new Date().toISOString().slice(0, 10)}.xlsx`
+    );
+    await logAuditClient('تصدير تقرير Excel', 'report', reportType, `${effectiveDataset.title} (${filteredRowsForExport.length} سجل)`);
     notifyToast('تم تصدير ملف Excel بنجاح');
   };
 
   const handleExportCsv = async () => {
     if (!canExport || filteredRowsForExport.length === 0) return;
-    exportToCsv(filteredRowsForExport, `itqan-${reportType}-${new Date().toISOString().slice(0, 10)}.csv`);
-    await logAuditClient('تصدير تقرير CSV', 'report', reportType, `${dataset.title} (${filteredRowsForExport.length} سجل)`);
+    exportToCsv(filteredRowsForExport, `itqan-${offlineBrowseMode ? 'offline-' : ''}${reportType}-${new Date().toISOString().slice(0, 10)}.csv`);
+    await logAuditClient('تصدير تقرير CSV', 'report', reportType, `${effectiveDataset.title} (${filteredRowsForExport.length} سجل)`);
     notifyToast('تم تصدير ملف CSV بنجاح');
   };
 
@@ -624,7 +824,7 @@ export const ReportsModule: React.FC = () => {
     try {
       const today = new Date().toISOString().slice(0, 10);
       await exportArabicTableToPdf({
-        title: dataset.title,
+        title: effectiveDataset.title,
         subtitle: `التاريخ: ${formatGregorianDate(today)} · ${formatHijriDate(today, activeSetting?.hijri_offset || 0)} · عدد السجلات: ${filteredRowsForExport.length}`,
         headerText: effectiveHeader,
         footerSignatures: signaturesText
@@ -633,9 +833,9 @@ export const ReportsModule: React.FC = () => {
           .filter(Boolean),
         columns: activeColumns,
         rows: filteredRowsForExport.map((r) => activeColumns.map((c) => r[c] ?? '—')),
-        fileName: `itqan-${reportType}-${today}.pdf`,
+        fileName: `itqan-${offlineBrowseMode ? 'offline-' : ''}${reportType}-${today}.pdf`,
       });
-      await logAuditClient('تصدير تقرير PDF', 'report', reportType, `${dataset.title} (${filteredRowsForExport.length} سجل)`);
+      await logAuditClient('تصدير تقرير PDF', 'report', reportType, `${effectiveDataset.title} (${filteredRowsForExport.length} سجل)`);
       notifyToast('تم إنشاء ملف PDF باللغة العربية بنجاح');
     } finally {
       setExportingPdf(false);
@@ -692,7 +892,121 @@ export const ReportsModule: React.FC = () => {
         }
       />
 
+      {/* Offline Browsing Mode & Past-Week IndexedDB Download Card */}
+      <div
+        data-testid="reports-offline-browsing-card"
+        className="rounded-2xl border border-[#064E3B]/25 bg-emerald-50/50 dark:bg-emerald-950/20 p-4 sm:p-5 space-y-3 no-print"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-xl bg-[#064E3B] text-white flex items-center justify-center shrink-0">
+              {offlineBrowseMode || !isOnline ? <CloudOff className="w-5 h-5" /> : <Database className="w-5 h-5" />}
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                  وضع التصفح دون إنترنت (Offline Browsing Mode)
+                </h3>
+                <span className="rounded-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 px-2 py-0.5 text-[11px] font-semibold text-slate-700 dark:text-slate-200 font-mono-num">
+                  {cachedReports.length} تقارير مخزنة في IndexedDB
+                </span>
+              </div>
+              <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5 leading-relaxed">
+                يُحفظ التقرير اليومي تلقائيًا، ويمكنك تحميل جميع تقارير الأسبوع الماضي (الحضور والتسميع اليومي والملخصات) للرجوع إليها في أي وقت حتى عند انقطاع الشبكة.
+              </p>
+              {weeklyMeta && (
+                <p className="text-[11px] text-[#064E3B] dark:text-emerald-300 font-medium mt-1 flex items-center gap-1.5">
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>
+                    آخر حزمة أسبوعية محفوظة: {weeklyMeta.fromDate} ← {weeklyMeta.toDate} ({weeklyMeta.reportCount} تقارير ·{' '}
+                    {weeklyMeta.totalRows} سجل)
+                  </span>
+                </p>
+              )}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleDownloadWeeklyPack}
+              disabled={downloadingPack}
+              data-testid="download-weekly-offline-reports-btn"
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[#064E3B] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#053d2e] disabled:opacity-50"
+            >
+              <HardDriveDownload className="w-4 h-4" />
+              <span>{downloadingPack ? 'جاري التحميل والحفظ...' : 'تحميل تقارير الأسبوع الماضي بالكامل'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setOfflineBrowseMode((v) => !v)}
+              data-testid="toggle-offline-browsing-btn"
+              className={`inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-semibold transition-colors ${
+                offlineBrowseMode
+                  ? 'border-amber-400 bg-amber-100 dark:bg-amber-950/50 text-amber-900 dark:text-amber-200'
+                  : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200'
+              }`}
+            >
+              <Calendar className="w-4 h-4" />
+              <span>{offlineBrowseMode ? 'العودة إلى التقارير المباشرة' : 'تصفح التقارير المحفوظة دون إنترنت'}</span>
+            </button>
+
+            {cachedReports.length > 0 && (
+              <button
+                type="button"
+                onClick={handleClearOfflineReports}
+                title="مسح ذاكرة التقارير المحفوظة"
+                className="p-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-500 hover:text-rose-600"
+              >
+                <Trash2 className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+        </div>
+
+        {offlineBrowseMode && (
+          <div className="pt-3 border-t border-emerald-200/70 dark:border-emerald-800/40 space-y-2.5">
+            {cachedReports.length === 0 ? (
+              <p className="text-xs text-slate-600 dark:text-slate-300">
+                لا توجد تقارير محفوظة بعد — اضغط على «تحميل تقارير الأسبوع الماضي بالكامل» لحفظها في IndexedDB.
+              </p>
+            ) : (
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1.5">
+                  اختر التقرير المحفوظ محليًا لاستعراضه وتصديره:
+                </label>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 max-h-52 overflow-y-auto pl-1">
+                  {cachedReports.map((cr) => {
+                    const selected = activeCachedReport?.id === cr.id;
+                    return (
+                      <button
+                        key={cr.id}
+                        type="button"
+                        onClick={() => setSelectedCachedId(cr.id)}
+                        className={`text-right rounded-xl border p-2.5 text-xs transition-colors ${
+                          selected
+                            ? 'border-[#064E3B] bg-white dark:bg-slate-900 ring-2 ring-[#064E3B]/20'
+                            : 'border-slate-200 dark:border-slate-800 bg-white/80 dark:bg-slate-900/70 hover:bg-white'
+                        }`}
+                      >
+                        <p className="font-bold text-slate-900 dark:text-white truncate">{cr.title}</p>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 flex items-center justify-between">
+                          <span>{cr.source_mode === 'weekly_pack' ? 'حزمة الأسبوع الماضي' : 'تقرير يومي تلقائي'}</span>
+                          <span className="font-mono-num font-semibold">{cr.rows.length} سجل</span>
+                        </p>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
       {/* Controls & Filters Panel */}
+      {!offlineBrowseMode && (
       <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 space-y-4 no-print">
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
           <div className="sm:col-span-2">
@@ -904,13 +1218,14 @@ export const ReportsModule: React.FC = () => {
           </div>
         </div>
       </div>
+      )}
 
       {/* Printable Report Sheet */}
       <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
         <div className="p-5 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
           <div>
             <p className="text-xs font-semibold text-[#064E3B] dark:text-emerald-400">{effectiveHeader}</p>
-            <h2 className="text-lg font-bold text-slate-900 dark:text-white mt-0.5">{dataset.title}</h2>
+            <h2 className="text-lg font-bold text-slate-900 dark:text-white mt-0.5">{effectiveDataset.title}</h2>
           </div>
           <div className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
             إجمالي السجلات: <strong className="text-slate-900 dark:text-white">{filteredRowsForExport.length}</strong> ·{' '}

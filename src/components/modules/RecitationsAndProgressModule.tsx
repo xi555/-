@@ -1,16 +1,20 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { BookOpen, CheckCircle2, Plus, Sparkles, Target } from 'lucide-react';
+import { BookOpen, CheckCircle2, Plus, Sparkles, Target, Trash2 } from 'lucide-react';
 import { useItqan } from '../../context/ItqanContext.tsx';
 import {
+  aggregateMemorizedPages,
+  calculateRecitationPages,
   computeStudentQuranProgress,
+  formatPagesCount,
+  getRecitationMemorizedPages,
   getSurahByNumber,
   QURAN_SURAHS,
   suggestNextRecitation,
   TOTAL_QURAN_AYAHS,
   validateAyahRange,
 } from '../../data/quranSurahs.ts';
-import type { RecitationRating, RecitationType } from '../../types/itqan.ts';
-import { EmptyState, Modal, PageHeader } from '../ui/CommonUI.tsx';
+import type { MemorizationPlan, Recitation, RecitationRating, RecitationType } from '../../types/itqan.ts';
+import { ConfirmDeleteModal, EmptyState, Modal, PageHeader } from '../ui/CommonUI.tsx';
 
 const RECITATION_TYPES: RecitationType[] = ['حفظ جديد', 'مراجعة قريبة', 'مراجعة بعيدة'];
 const RATINGS: RecitationRating[] = ['ممتاز', 'جيد جدًا', 'جيد', 'مقبول', 'يحتاج متابعة', 'لم يسمّع'];
@@ -38,8 +42,11 @@ export const RecitationsModule: React.FC = () => {
   const [memScore, setMemScore] = useState(98);
   const [tajweedScore, setTajweedScore] = useState(96);
   const [rating, setRating] = useState<RecitationRating>('ممتاز');
+  const [pagesCount, setPagesCount] = useState<number>(() => calculateRecitationPages(78, 1, 15));
   const [notes, setNotes] = useState('');
   const [nextHomework, setNextHomework] = useState('');
+  const [confirmDeleteRec, setConfirmDeleteRec] = useState<Recitation | null>(null);
+  const [deletingRec, setDeletingRec] = useState(false);
 
   useEffect(() => {
     if (!selectedStudentId && students.length > 0) {
@@ -70,6 +77,20 @@ export const RecitationsModule: React.FC = () => {
     setToAyah(suggestion.to_ayah);
   }, [selectedStudentId, lastNewMem?.id]);
 
+  // Auto-calculate Mushaf pages count whenever Surah, Ayah range, type, or rating changes
+  useEffect(() => {
+    if (recType === 'حفظ جديد' && rating !== 'لم يسمّع') {
+      setPagesCount(calculateRecitationPages(surahNumber, fromAyah, toAyah));
+    } else {
+      setPagesCount(0);
+    }
+  }, [surahNumber, fromAyah, toAyah, recType, rating]);
+
+  const studentPageTotals = useMemo(
+    () => aggregateMemorizedPages(studentRecitations, date),
+    [studentRecitations, date]
+  );
+
   if (!bundle) return null;
 
   const currentSurah = getSurahByNumber(surahNumber);
@@ -82,6 +103,8 @@ export const RecitationsModule: React.FC = () => {
       notifyToast(ayahValidationError, 'error');
       return;
     }
+    const effectivePages =
+      recType === 'حفظ جديد' && rating !== 'لم يسمّع' ? Math.max(0, Number(pagesCount) || 0) : 0;
     await mutateRecord('recitations', 'upsert', {
       id: `rec-${crypto.randomUUID().slice(0, 8)}`,
       center_id: selectedStudent.center_id,
@@ -99,6 +122,7 @@ export const RecitationsModule: React.FC = () => {
       mem_score: memScore,
       tajweed_score: tajweedScore,
       rating,
+      pages_count: effectivePages,
       notes,
       next_homework: nextHomework,
     });
@@ -218,23 +242,39 @@ export const RecitationsModule: React.FC = () => {
                 </div>
               )}
 
-              <div>
-                <label className="block text-xs font-semibold mb-1.5">نوع التسميع</label>
-                <div className="grid grid-cols-3 gap-2">
-                  {RECITATION_TYPES.map((t) => (
-                    <button
-                      key={t}
-                      type="button"
-                      onClick={() => setRecType(t)}
-                      className={`py-2.5 rounded-xl text-xs font-semibold border transition-colors ${
-                        recType === t
-                          ? 'bg-[#064E3B] text-white border-[#064E3B]'
-                          : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
-                      }`}
-                    >
-                      {t}
-                    </button>
-                  ))}
+              <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end">
+                <div className="sm:col-span-3">
+                  <label className="block text-xs font-semibold mb-1.5">نوع التسميع</label>
+                  <div className="grid grid-cols-3 gap-2">
+                    {RECITATION_TYPES.map((t) => (
+                      <button
+                        key={t}
+                        type="button"
+                        onClick={() => setRecType(t)}
+                        className={`py-2.5 rounded-xl text-xs font-semibold border transition-colors ${
+                          recType === t
+                            ? 'bg-[#064E3B] text-white border-[#064E3B]'
+                            : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        {t}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold mb-1.5">عدد صفحات الحفظ اليومي</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={604}
+                    step="0.25"
+                    disabled={recType !== 'حفظ جديد' || rating === 'لم يسمّع'}
+                    value={pagesCount}
+                    onChange={(e) => setPagesCount(Math.max(0, Number(e.target.value)))}
+                    data-testid="recitation-pages-count-input"
+                    className="w-full font-mono-num rounded-xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 px-3 py-2 text-sm font-bold text-[#064E3B] dark:text-emerald-300 disabled:opacity-50"
+                  />
                 </div>
               </div>
 
@@ -372,14 +412,49 @@ export const RecitationsModule: React.FC = () => {
               )}
             </div>
 
+              <div className="mb-4 grid grid-cols-2 gap-2.5 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200/70 dark:border-emerald-900/60 p-3 text-xs">
+                <div>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">صفحات الحفظ اليوم ({date})</p>
+                  <p className="font-mono-num text-sm font-bold text-[#064E3B] dark:text-emerald-400 mt-0.5">
+                    {formatPagesCount(studentPageTotals.todayPages)} صفحة
+                  </p>
+                </div>
+                <div>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">إجمالي الصفحات المحفوظة للطالب</p>
+                  <p className="font-mono-num text-sm font-bold text-slate-900 dark:text-white mt-0.5">
+                    {formatPagesCount(studentPageTotals.totalPages)} صفحة
+                  </p>
+                </div>
+              </div>
+
             <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-[540px] overflow-y-auto">
-              {studentRecitations.map((r) => (
+              {studentRecitations.map((r) => {
+                const memPages = getRecitationMemorizedPages(r);
+                return (
                 <div key={r.id} className="py-3 first:pt-0">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-sm font-bold text-slate-900 dark:text-white">
                       سورة {getSurahByNumber(r.surah_number)?.nameAr} ({r.from_ayah} - {r.to_ayah})
                     </span>
-                    <span className="text-xs font-semibold text-[#064E3B] dark:text-emerald-400">{r.rating}</span>
+                    <div className="flex items-center gap-2">
+                      {memPages > 0 && (
+                        <span className="rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 px-2 py-0.5 font-mono-num text-[11px] font-bold text-[#064E3B] dark:text-emerald-400">
+                          +{formatPagesCount(memPages)} صفحة
+                        </span>
+                      )}
+                      <span className="text-xs font-semibold text-[#064E3B] dark:text-emerald-400">{r.rating}</span>
+                      {canEdit && (
+                        <button
+                          type="button"
+                          data-testid={`delete-recitation-${r.id}`}
+                          onClick={() => setConfirmDeleteRec(r)}
+                          className="p-1 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30"
+                          title="حذف سجل التسميع"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
                   </div>
                   <p className="text-xs text-slate-500 mt-1">
                     {r.date} · {r.type} · الحفظ {r.mem_score}% · التجويد {r.tajweed_score}%
@@ -389,7 +464,8 @@ export const RecitationsModule: React.FC = () => {
                     <p className="text-[11px] text-[#C5A059] mt-1">الواجب القادم: {r.next_homework}</p>
                   )}
                 </div>
-              ))}
+                );
+              })}
               {studentRecitations.length === 0 && (
                 <p className="text-xs text-slate-500 text-center py-8">لا توجد سجلات تسميع لهذا الطالب بعد</p>
               )}
@@ -397,6 +473,31 @@ export const RecitationsModule: React.FC = () => {
           </div>
         </div>
       )}
+
+      <ConfirmDeleteModal
+        open={!!confirmDeleteRec}
+        onClose={() => setConfirmDeleteRec(null)}
+        onConfirm={async () => {
+          if (!confirmDeleteRec) return;
+          setDeletingRec(true);
+          try {
+            await mutateRecord('recitations', 'delete', confirmDeleteRec);
+            notifyToast('تم حذف سجل التسميع بنجاح', 'info');
+            setConfirmDeleteRec(null);
+          } finally {
+            setDeletingRec(false);
+          }
+        }}
+        title="تأكيد حذف سجل التسميع"
+        itemName={
+          confirmDeleteRec
+            ? `سورة ${getSurahByNumber(confirmDeleteRec.surah_number)?.nameAr || ''} (${confirmDeleteRec.from_ayah}-${confirmDeleteRec.to_ayah})`
+            : undefined
+        }
+        description="سيتم حذف سجل التسميع وإعادة احتساب رصيد الصفحات المحفوظة للطالب تلقائيًا."
+        busy={deletingRec}
+        confirmTestId="confirm-delete-recitation-btn"
+      />
     </div>
   );
 };
@@ -412,6 +513,8 @@ export const QuranProgressAndPlansModule: React.FC = () => {
 
   const [selectedStudentId, setSelectedStudentId] = useState('');
   const [planOpen, setPlanOpen] = useState(false);
+  const [confirmDeletePlan, setConfirmDeletePlan] = useState<MemorizationPlan | null>(null);
+  const [deletingPlan, setDeletingPlan] = useState(false);
   const [planForm, setPlanForm] = useState({
     name: '',
     target_type: 'student' as 'student' | 'circle',
@@ -505,8 +608,11 @@ export const QuranProgressAndPlansModule: React.FC = () => {
       />
 
       {/* Metrics Strip */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3">
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
         {[
+          ['صفحات الحفظ اليوم', `${formatPagesCount(progress.todayPagesMemorized)} صفحة`],
+          ['صفحات الأسبوع', `${formatPagesCount(progress.weeklyPagesMemorized)} صفحة`],
+          ['إجمالي الصفحات المحفوظة', `${formatPagesCount(progress.totalPagesMemorized)} صفحة`],
           ['نسبة الإنجاز الكلية', `${progress.completionPercent}%`],
           ['الآيات المحفوظة', `${progress.uniqueAyahsMemorized} / ${TOTAL_QURAN_AYAHS}`],
           ['السور المكتملة', `${progress.completedSurahs.length} / 114`],
@@ -600,9 +706,22 @@ export const QuranProgressAndPlansModule: React.FC = () => {
                         {p.target_type === 'student' ? 'طالب' : 'حلقة'}: {targetLabel || '—'} · {p.start_date} إلى {p.end_date}
                       </p>
                     </div>
-                    <span className={`text-xs font-bold ${isBehind ? 'text-rose-600' : 'text-emerald-600'}`}>
-                      {isBehind ? 'تنبيه تأخر' : p.status}
-                    </span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <span className={`text-xs font-bold ${isBehind ? 'text-rose-600' : 'text-emerald-600'}`}>
+                        {isBehind ? 'تنبيه تأخر' : p.status}
+                      </span>
+                      {canEditPlans && (
+                        <button
+                          type="button"
+                          data-testid={`delete-plan-${p.id}`}
+                          onClick={() => setConfirmDeletePlan(p)}
+                          className="p-1 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30"
+                          title="حذف الخطة"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
                   </div>
                   <p className="text-xs text-slate-600 dark:text-slate-300">
                     الحفظ اليومي: {p.daily_mem} · المراجعة: {p.daily_review} · الشهري: {p.monthly_goal}
@@ -705,6 +824,27 @@ export const QuranProgressAndPlansModule: React.FC = () => {
           </button>
         </form>
       </Modal>
+
+      <ConfirmDeleteModal
+        open={!!confirmDeletePlan}
+        onClose={() => setConfirmDeletePlan(null)}
+        onConfirm={async () => {
+          if (!confirmDeletePlan) return;
+          setDeletingPlan(true);
+          try {
+            await mutateRecord('memorization_plans', 'delete', confirmDeletePlan);
+            notifyToast(`تم حذف خطة الحفظ «${confirmDeletePlan.name}»`, 'info');
+            setConfirmDeletePlan(null);
+          } finally {
+            setDeletingPlan(false);
+          }
+        }}
+        title="تأكيد حذف خطة الحفظ"
+        itemName={confirmDeletePlan?.name}
+        description="سيتم حذف خطة الحفظ من سجل المركز والمزامنة."
+        busy={deletingPlan}
+        confirmTestId="confirm-delete-plan-btn"
+      />
     </div>
   );
 };

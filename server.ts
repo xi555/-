@@ -5,21 +5,23 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
-import { validateAyahRange } from './src/data/quranSurahs.ts';
+import { calculateRecitationPages, validateAyahRange } from './src/data/quranSurahs.ts';
 import type { PermissionKey, UserRole } from './src/types/itqan.ts';
 import {
   ALL_PERMISSIONS,
   appendAuditLog,
   createAuthMiddleware,
   DEFAULT_ROLE_PERMISSIONS,
+  getSessionSecretSource,
   hashPassword,
+  initSessionSecret,
   loadUserWithPermissions,
   requirePermission,
   signToken,
   verifyPassword,
   type AuthRequest,
 } from './server/auth.ts';
-import { getDb, persistDbNow, queryAll, queryOne, runSql } from './server/db.ts';
+import { getDb, getDbPersistenceInfo, getOrCreateSystemMeta, persistDbNow, queryAll, queryOne, runSql } from './server/db.ts';
 import { createInitialSuperAdmin, seedPreviewCentersData, seedReferenceTables } from './server/seed.ts';
 
 dotenv.config();
@@ -41,6 +43,8 @@ function getEnvAdminPasscode(): string {
 
 async function startServer() {
   const db = await getDb();
+  initSessionSecret(db);
+  const dbInstanceId = getOrCreateSystemMeta(db, 'db_instance_id', () => `db-${crypto.randomUUID()}`);
   seedReferenceTables(db);
 
   const app = express();
@@ -70,24 +74,30 @@ async function startServer() {
       currentDb,
       "SELECT id, national_id FROM users WHERE role = 'super_admin' AND deleted = 0 LIMIT 1"
     );
+    const anyUser = queryOne<{ id: string }>(
+      currentDb,
+      'SELECT id FROM users WHERE deleted = 0 LIMIT 1'
+    );
     const hasEnvPasscode = getEnvAdminPasscode().length > 0;
-    const needsSetup = !superAdmin && !hasEnvPasscode;
+    const needsSetup = !superAdmin && !anyUser && !hasEnvPasscode;
     res.json({
       needsSetup,
       hasEnvPasscode,
       hasSuperAdmin: !!superAdmin,
+      hasLegacySuperAdmin: !!superAdmin,
+      db_instance_id: dbInstanceId,
     });
   }));
 
   // First-Run One-Time Super Admin Setup
   app.post('/api/auth/setup', safe(async (req, res) => {
     const currentDb = await getDb();
-    const existingSuperAdmin = queryOne<{ id: string }>(
+    const existingAnyUser = queryOne<{ id: string }>(
       currentDb,
-      "SELECT id FROM users WHERE role = 'super_admin' AND deleted = 0 LIMIT 1"
+      'SELECT id FROM users WHERE deleted = 0 LIMIT 1'
     );
-    if (existingSuperAdmin || getEnvAdminPasscode().length > 0) {
-      res.status(409).json({ error: 'تم إعداد حساب مسؤول النظام مسبقًا' });
+    if (existingAnyUser || getEnvAdminPasscode().length > 0) {
+      res.status(409).json({ error: 'تم إعداد حساب مسؤول النظام مسبقًا ولا يمكن إعادة التهيئة' });
       return;
     }
 
@@ -252,6 +262,7 @@ async function startServer() {
       entityId: authUser.id,
       deviceId: device_id || 'web',
     });
+    persistDbNow();
 
     const token = signToken({ userId: authUser.id, role: authUser.role, centerId: authUser.center_id });
     res.json({ token, user: authUser });
@@ -333,6 +344,7 @@ async function startServer() {
       entityType: 'user',
       entityId: user.id,
     });
+    persistDbNow();
     const refreshed = loadUserWithPermissions(currentDb, user.id);
     res.json({ ok: true, user: refreshed });
   }));
@@ -351,6 +363,7 @@ async function startServer() {
       new Date().toISOString(),
       user.id,
     ]);
+    persistDbNow();
     res.json({ ok: true });
   }));
 
@@ -500,7 +513,10 @@ async function startServer() {
     );
     const certificates = filterByCenterAndRole(
       queryAll<Record<string, unknown>>(currentDb, 'SELECT * FROM certificates WHERE deleted = 0')
-    );
+    ).map((c) => ({
+      ...c,
+      style_config: parseJsonSafe<Record<string, unknown>>(c.style_config, {}),
+    }));
 
     const tasks = isSuper
       ? queryAll(currentDb, 'SELECT * FROM tasks WHERE deleted = 0')
@@ -570,7 +586,10 @@ async function startServer() {
       ...s,
       work_days: parseJsonSafe<string[]>(s.work_days, []),
       grading_scale: parseJsonSafe(s.grading_scale, []),
+      certificate_templates: parseJsonSafe<unknown[]>(s.certificate_templates, []),
     }));
+
+    const dbInfo = isSuper ? getDbPersistenceInfo() : null;
 
     res.json({
       centers,
@@ -595,11 +614,24 @@ async function startServer() {
       notifications,
       audit_logs,
       settings,
+      current_user: user,
       server_time: new Date().toISOString(),
+      db_instance_id: dbInstanceId,
+      ...(dbInfo
+        ? {
+            system_diagnostics: {
+              storage_mode: dbInfo.isCustomDataDir ? 'custom_persistent_dir' : 'local_app_directory',
+              is_custom_data_dir: dbInfo.isCustomDataDir,
+              session_secret_source: getSessionSecretSource(),
+              db_size_bytes: dbInfo.dbSizeBytes,
+              last_saved_at: dbInfo.lastSavedAt,
+            },
+          }
+        : {}),
     });
   }));
 
-  // Create or Update User Account (Admins, Teachers, Students) with server-side scrypt hashing
+  // Create or Update User Account (Admins, Teachers, Students) with server-side scrypt hashing & synchronous disk persistence
   app.post('/api/users', authMiddleware, safe(async (req: AuthRequest, res) => {
     const currentDb = await getDb();
     const actor = req.authUser!;
@@ -617,6 +649,8 @@ async function startServer() {
       temp_password?: string;
       permissions?: PermissionKey[];
       linked_entity_id?: string | null;
+      device_id?: string;
+      source?: string;
     };
 
     if (body.role === 'super_admin' && actor.role !== 'super_admin') {
@@ -625,6 +659,14 @@ async function startServer() {
     }
     if (body.role === 'admin' && !actor.permissions.includes('manage_admins') && actor.role !== 'super_admin') {
       res.status(403).json({ error: 'ليس لديك صلاحية إدارة الإداريين' });
+      return;
+    }
+    if (body.role === 'teacher' && !actor.permissions.includes('manage_teachers') && actor.role !== 'super_admin') {
+      res.status(403).json({ error: 'ليس لديك صلاحية إدارة المحفظين' });
+      return;
+    }
+    if (body.role === 'student' && !actor.permissions.includes('manage_students') && actor.role !== 'super_admin') {
+      res.status(403).json({ error: 'ليس لديك صلاحية إدارة الطلاب' });
       return;
     }
     if (actor.role !== 'super_admin' && body.center_id !== actor.center_id) {
@@ -639,11 +681,27 @@ async function startServer() {
     }
 
     const now = new Date().toISOString();
-    const existingById = body.id ? queryOne<{ id: string }>(currentDb, 'SELECT id FROM users WHERE id = ?', [body.id]) : null;
+    const auditSource = body.source ? `${body.source} (${body.device_id || 'web'})` : body.device_id || 'web';
+
+    // Match either by explicit id OR by linked_entity_id for teacher/student to prevent duplicate user errors
+    const existingById = body.id
+      ? queryOne<{ id: string; status: 'نشط' | 'موقوف'; full_name: string; role: UserRole; linked_entity_id: string | null }>(
+          currentDb,
+          'SELECT id, status, full_name, role, linked_entity_id FROM users WHERE id = ? AND deleted = 0',
+          [body.id]
+        )
+      : body.linked_entity_id
+      ? queryOne<{ id: string; status: 'نشط' | 'موقوف'; full_name: string; role: UserRole; linked_entity_id: string | null }>(
+          currentDb,
+          'SELECT id, status, full_name, role, linked_entity_id FROM users WHERE linked_entity_id = ? AND role = ? AND deleted = 0',
+          [body.linked_entity_id, body.role]
+        )
+      : null;
+
     const duplicateNid = queryOne<{ id: string }>(
       currentDb,
       'SELECT id FROM users WHERE national_id = ? AND deleted = 0 AND id != ?',
-      [nid, body.id || '']
+      [nid, existingById?.id || body.id || '']
     );
     if (duplicateNid) {
       res.status(409).json({ error: 'رقم الهوية مسجل لمستخدم آخر مسبقًا' });
@@ -651,6 +709,15 @@ async function startServer() {
     }
 
     if (existingById) {
+      // Preserve existing status permanently unless explicitly changed to 'نشط' or 'موقوف'
+      const nextStatus: 'نشط' | 'موقوف' =
+        body.status === 'نشط' || body.status === 'موقوف' ? body.status : existingById.status;
+
+      if (existingById.id === actor.id && nextStatus === 'موقوف') {
+        res.status(400).json({ error: 'لا يمكنك إيقاف حسابك الشخصي أثناء تسجيل الدخول' });
+        return;
+      }
+
       runSql(
         currentDb,
         `UPDATE users SET national_id = ?, full_name = ?, role = ?, center_id = ?, phone = ?, birth_date = ?, job_title = ?, hire_date = ?, status = ?, linked_entity_id = ?, version = version + 1, updated_at = ?
@@ -664,8 +731,8 @@ async function startServer() {
           body.birth_date || '',
           body.job_title || '',
           body.hire_date || '',
-          body.status || 'نشط',
-          body.linked_entity_id || null,
+          nextStatus,
+          body.linked_entity_id !== undefined ? body.linked_entity_id : existingById.linked_entity_id,
           now,
           existingById.id,
         ]
@@ -682,16 +749,25 @@ async function startServer() {
           runSql(currentDb, 'INSERT OR IGNORE INTO user_permissions (user_id, permission_key) VALUES (?, ?)', [existingById.id, p]);
         }
       }
+
+      const statusChanged = existingById.status !== nextStatus;
       appendAuditLog(currentDb, {
         userId: actor.id,
         userName: actor.full_name,
         centerId: body.center_id || actor.center_id,
-        action: 'تحديث بيانات وصلاحيات حساب مستخدم',
+        action: statusChanged
+          ? nextStatus === 'نشط'
+            ? 'تفعيل حساب مستخدم'
+            : 'إلغاء تفعيل حساب مستخدم'
+          : 'تحديث بيانات وصلاحيات حساب مستخدم',
         entityType: 'user',
         entityId: existingById.id,
-        afterValue: body.full_name,
+        beforeValue: `الحالة السابقة: ${existingById.status}`,
+        afterValue: `${body.full_name} (${body.role}) · الحالة: ${nextStatus}`,
+        deviceId: auditSource,
       });
-      res.json({ ok: true, id: existingById.id });
+      persistDbNow();
+      res.json({ ok: true, id: existingById.id, status: nextStatus });
       return;
     }
 
@@ -701,6 +777,7 @@ async function startServer() {
     }
 
     const newId = body.id || `usr-${crypto.randomUUID().slice(0, 8)}`;
+    const initialStatus: 'نشط' | 'موقوف' = body.status === 'موقوف' ? 'موقوف' : 'نشط';
     runSql(
       currentDb,
       `INSERT INTO users (id, national_id, full_name, role, center_id, phone, birth_date, job_title, hire_date, status, password_hash, must_change_password, linked_entity_id, version, created_at, updated_at, deleted)
@@ -715,7 +792,7 @@ async function startServer() {
         body.birth_date || '',
         body.job_title || '',
         body.hire_date || now.slice(0, 10),
-        body.status || 'نشط',
+        initialStatus,
         hashPassword(body.temp_password),
         body.linked_entity_id || null,
         now,
@@ -735,10 +812,147 @@ async function startServer() {
       action: 'إنشاء حساب مستخدم جديد',
       entityType: 'user',
       entityId: newId,
-      afterValue: `${body.full_name} (${body.role})`,
+      afterValue: `${body.full_name} (${body.role}) · الحالة: ${initialStatus}`,
+      deviceId: auditSource,
     });
 
-    res.json({ ok: true, id: newId });
+    persistDbNow();
+    res.json({ ok: true, id: newId, status: initialStatus });
+  }));
+
+  // Explicit Manual Account Activation / Deactivation Endpoint
+  app.patch('/api/users/:id/status', authMiddleware, safe(async (req: AuthRequest, res) => {
+    const currentDb = await getDb();
+    const actor = req.authUser!;
+    const targetId = req.params.id;
+    const { status, device_id, source } = req.body as {
+      status?: 'نشط' | 'موقوف';
+      device_id?: string;
+      source?: string;
+    };
+    if (status !== 'نشط' && status !== 'موقوف') {
+      res.status(400).json({ error: 'حالة الحساب يجب أن تكون نشط أو موقوف' });
+      return;
+    }
+
+    const target = queryOne<{
+      id: string;
+      full_name: string;
+      role: UserRole;
+      center_id: string | null;
+      status: 'نشط' | 'موقوف';
+    }>(currentDb, 'SELECT id, full_name, role, center_id, status FROM users WHERE id = ? AND deleted = 0', [targetId]);
+    if (!target) {
+      res.status(404).json({ error: 'حساب المستخدم غير موجود' });
+      return;
+    }
+    if (target.id === actor.id && status === 'موقوف') {
+      res.status(400).json({ error: 'لا يمكنك إيقاف حسابك الشخصي أثناء تسجيل الدخول' });
+      return;
+    }
+    if (target.role === 'super_admin' && actor.role !== 'super_admin') {
+      res.status(403).json({ error: 'فقط مسؤول النظام العام يمكنه تعديل حالة مسؤول نظام' });
+      return;
+    }
+    if (target.role === 'admin' && actor.role !== 'super_admin' && !actor.permissions.includes('manage_admins')) {
+      res.status(403).json({ error: 'ليس لديك صلاحية تعديل حالة الإداريين' });
+      return;
+    }
+    if (target.role === 'teacher' && actor.role !== 'super_admin' && !actor.permissions.includes('manage_teachers')) {
+      res.status(403).json({ error: 'ليس لديك صلاحية تعديل حالة المحفظين' });
+      return;
+    }
+    if (actor.role !== 'super_admin' && target.center_id !== actor.center_id) {
+      res.status(403).json({ error: 'لا يمكنك تعديل مستخدمين خارج مركزك' });
+      return;
+    }
+    if (target.role === 'super_admin' && status === 'موقوف') {
+      const activeSuperCount = queryOne<{ cnt: number }>(
+        currentDb,
+        "SELECT COUNT(*) as cnt FROM users WHERE role = 'super_admin' AND status = 'نشط' AND deleted = 0"
+      );
+      if ((activeSuperCount?.cnt || 0) <= 1) {
+        res.status(400).json({ error: 'لا يمكن إيقاف آخر حساب مسؤول نظام عام نشط في المنصة' });
+        return;
+      }
+    }
+
+    const now = new Date().toISOString();
+    runSql(currentDb, 'UPDATE users SET status = ?, version = version + 1, updated_at = ? WHERE id = ?', [
+      status,
+      now,
+      target.id,
+    ]);
+
+    const auditSource = source ? `${source} (${device_id || 'web'})` : device_id || 'web';
+    appendAuditLog(currentDb, {
+      userId: actor.id,
+      userName: actor.full_name,
+      centerId: target.center_id || actor.center_id,
+      action: status === 'نشط' ? 'تفعيل حساب مستخدم' : 'إلغاء تفعيل حساب مستخدم',
+      entityType: 'user',
+      entityId: target.id,
+      beforeValue: `الحالة السابقة: ${target.status}`,
+      afterValue: `${target.full_name} (${target.role}) · الحالة الجديدة: ${status}`,
+      deviceId: auditSource,
+    });
+
+    persistDbNow();
+    res.json({ ok: true, id: target.id, status });
+  }));
+
+  // Explicit Account Soft-Delete Endpoint with Full Audit Trail
+  app.delete('/api/users/:id', authMiddleware, safe(async (req: AuthRequest, res) => {
+    const currentDb = await getDb();
+    const actor = req.authUser!;
+    const targetId = req.params.id;
+    const target = queryOne<{
+      id: string;
+      full_name: string;
+      role: UserRole;
+      center_id: string | null;
+      status: string;
+    }>(currentDb, 'SELECT id, full_name, role, center_id, status FROM users WHERE id = ? AND deleted = 0', [targetId]);
+    if (!target) {
+      res.status(404).json({ error: 'حساب المستخدم غير موجود' });
+      return;
+    }
+    if (target.id === actor.id) {
+      res.status(400).json({ error: 'لا يمكنك حذف حسابك الشخصي' });
+      return;
+    }
+    if (target.role === 'super_admin' && actor.role !== 'super_admin') {
+      res.status(403).json({ error: 'فقط مسؤول النظام العام يمكنه حذف حساب مسؤول نظام' });
+      return;
+    }
+    if (target.role === 'admin' && actor.role !== 'super_admin' && !actor.permissions.includes('manage_admins')) {
+      res.status(403).json({ error: 'ليس لديك صلاحية حذف الإداريين' });
+      return;
+    }
+    if (actor.role !== 'super_admin' && target.center_id !== actor.center_id) {
+      res.status(403).json({ error: 'لا يمكنك حذف مستخدمين خارج مركزك' });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    runSql(currentDb, 'UPDATE users SET deleted = 1, status = ?, version = version + 1, updated_at = ? WHERE id = ?', [
+      'موقوف',
+      now,
+      target.id,
+    ]);
+    appendAuditLog(currentDb, {
+      userId: actor.id,
+      userName: actor.full_name,
+      centerId: target.center_id || actor.center_id,
+      action: 'حذف/أرشفة حساب مستخدم',
+      entityType: 'user',
+      entityId: target.id,
+      beforeValue: `${target.full_name} (${target.role}) · ${target.status}`,
+      afterValue: 'تم الحذف/الأرشفة إداريًا',
+      deviceId: String(req.headers['x-itqan-device'] || 'web'),
+    });
+    persistDbNow();
+    res.json({ ok: true, id: target.id });
   }));
 
   // Generic Secure Sync / Mutation Handler (Validates RBAC + Tenant Isolation + Input Rules)
@@ -770,16 +984,126 @@ async function startServer() {
       return recCenterId === actor.center_id;
     };
 
+    const VERSIONED_SYNC_TABLES = new Set([
+      'centers',
+      'students',
+      'teachers',
+      'circles',
+      'attendance_sessions',
+      'attendance_records',
+      'recitations',
+      'memorization_plans',
+      'exams',
+      'exam_results',
+      'certificates',
+      'tasks',
+      'meetings',
+      'decisions',
+      'supervisory_visits',
+      'admin_plans',
+      'courses',
+      'activities',
+      'notifications',
+    ]);
+
     for (const m of mutations) {
       const rec = m.record || {};
-      const recId = String(rec.id || '');
+      const recId = String(m.table === 'center_settings' ? rec.center_id || '' : rec.id || '');
       const now = new Date().toISOString();
 
       try {
+        if (m.id) {
+          const alreadyApplied = queryOne<{ mutation_id: string }>(
+            currentDb,
+            'SELECT mutation_id FROM sync_applied_mutations WHERE mutation_id = ?',
+            [m.id]
+          );
+          if (alreadyApplied) {
+            appliedIds.push(m.id);
+            continue;
+          }
+        }
+
+        if (
+          typeof m.base_version === 'number' &&
+          m.base_version > 0 &&
+          recId &&
+          VERSIONED_SYNC_TABLES.has(m.table) &&
+          !(m.table === 'notifications' && rec.mark_read_only)
+        ) {
+          const serverRow = queryOne<{ version: number; deleted: number }>(
+            currentDb,
+            `SELECT version, deleted FROM ${m.table} WHERE id = ?`,
+            [recId]
+          );
+          if (serverRow && Number(serverRow.version || 0) > m.base_version) {
+            throw new Error(
+              `تعارض في البيانات: تم تعديل السجل من جهاز آخر (إصدار الخادم ${serverRow.version} أحدث من ${m.base_version})`
+            );
+          }
+        }
+
+        if (m.table === 'users') {
+          throw new Error('لا يُسمح بتعديل أو استبدال حسابات المستخدمين وحالة التفعيل عبر المزامنة غير المتصلة');
+        }
+
         if (m.table === 'centers') {
           if (!checkPerm('manage_centers')) throw new Error('غير مصرح بإدارة المراكز');
           if (m.op === 'delete') {
-            runSql(currentDb, 'UPDATE centers SET deleted = 1, updated_at = ?, version = version + 1 WHERE id = ?', [now, recId]);
+            if (actor.role !== 'super_admin') {
+              throw new Error('حذف المركز بالكامل متاح للمسؤول الأعلى للنظام فقط');
+            }
+            const existingCenter = queryOne<{ id: string; name: string }>(
+              currentDb,
+              'SELECT id, name FROM centers WHERE id = ? AND deleted = 0',
+              [recId]
+            );
+            if (existingCenter) {
+              runSql(currentDb, 'UPDATE centers SET deleted = 1, updated_at = ?, version = version + 1 WHERE id = ?', [now, recId]);
+              const childTables = [
+                'circles',
+                'teachers',
+                'students',
+                'attendance_sessions',
+                'attendance_records',
+                'recitations',
+                'memorization_plans',
+                'exams',
+                'exam_results',
+                'certificates',
+                'tasks',
+                'meetings',
+                'decisions',
+                'supervisory_visits',
+                'admin_plans',
+                'courses',
+                'activities',
+                'notifications',
+              ];
+              for (const childTable of childTables) {
+                runSql(
+                  currentDb,
+                  `UPDATE ${childTable} SET deleted = 1, updated_at = ?, version = version + 1 WHERE center_id = ? AND deleted = 0`,
+                  [now, recId]
+                );
+              }
+              runSql(
+                currentDb,
+                "UPDATE users SET deleted = 1, status = 'موقوف', updated_at = ?, version = version + 1 WHERE center_id = ? AND role != 'super_admin' AND deleted = 0",
+                [now, recId]
+              );
+            }
+            appendAuditLog(currentDb, {
+              userId: actor.id,
+              userName: actor.full_name,
+              centerId: recId,
+              action: 'حذف مركز',
+              entityType: 'center',
+              entityId: recId,
+              afterValue: existingCenter?.name || String(rec.name || ''),
+              deviceId: device_id,
+            });
+            appliedIds.push(m.id);
           } else {
             runSql(
               currentDb,
@@ -808,65 +1132,120 @@ async function startServer() {
               `INSERT OR IGNORE INTO center_settings (center_id, report_header, grading_scale) VALUES (?, ?, ?)`,
               [recId, `إتقان — ${String(rec.name || '')}`, '[]']
             );
+            appendAuditLog(currentDb, {
+              userId: actor.id,
+              userName: actor.full_name,
+              centerId: recId,
+              action: 'حفظ بيانات مركز',
+              entityType: 'center',
+              entityId: recId,
+              afterValue: String(rec.name || ''),
+              deviceId: device_id,
+            });
+            appliedIds.push(m.id);
           }
-          appendAuditLog(currentDb, {
-            userId: actor.id,
-            userName: actor.full_name,
-            centerId: recId,
-            action: m.op === 'delete' ? 'أرشفة مركز' : 'حفظ بيانات مركز',
-            entityType: 'center',
-            entityId: recId,
-            afterValue: String(rec.name || ''),
-            deviceId: device_id,
-          });
-          appliedIds.push(m.id);
         } else if (m.table === 'students') {
           if (!checkPerm('manage_students')) throw new Error('غير مصرح بإدارة الطلاب');
-          if (!checkCenter(rec.center_id)) throw new Error('تجاوز نطاق المركز');
           if (m.op === 'delete') {
-            runSql(currentDb, 'UPDATE students SET deleted = 1, updated_at = ?, version = version + 1 WHERE id = ?', [now, recId]);
-          } else {
-            const dup = queryOne<{ id: string }>(
+            const existingStudent = queryOne<{ id: string; center_id: string; full_name: string }>(
               currentDb,
-              'SELECT id FROM students WHERE national_id = ? AND deleted = 0 AND id != ?',
-              [String(rec.national_id || ''), recId]
+              'SELECT id, center_id, full_name FROM students WHERE id = ? AND deleted = 0',
+              [recId]
             );
-            if (dup) throw new Error('رقم الهوية مسجل لطالب آخر');
-            runSql(
-              currentDb,
-              `INSERT INTO students (id, center_id, full_name, national_id, birth_date, phone, teacher_id, circle_id, photo_url, guardian_name, guardian_phone, address, school_grade, enrolled_at, previous_memorization, tajweed_level, status, notes, transfer_history, version, created_at, updated_at, deleted)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0)
-               ON CONFLICT(id) DO UPDATE SET center_id=excluded.center_id, full_name=excluded.full_name, national_id=excluded.national_id, birth_date=excluded.birth_date, phone=excluded.phone, teacher_id=excluded.teacher_id, circle_id=excluded.circle_id, photo_url=excluded.photo_url, guardian_name=excluded.guardian_name, guardian_phone=excluded.guardian_phone, address=excluded.address, school_grade=excluded.school_grade, enrolled_at=excluded.enrolled_at, previous_memorization=excluded.previous_memorization, tajweed_level=excluded.tajweed_level, status=excluded.status, notes=excluded.notes, transfer_history=excluded.transfer_history, version=students.version+1, updated_at=excluded.updated_at, deleted=0`,
-              [
-                recId,
-                String(rec.center_id || ''),
-                String(rec.full_name || ''),
-                String(rec.national_id || ''),
-                String(rec.birth_date || ''),
-                String(rec.phone || ''),
-                rec.teacher_id ? String(rec.teacher_id) : null,
-                rec.circle_id ? String(rec.circle_id) : null,
-                String(rec.photo_url || ''),
-                String(rec.guardian_name || ''),
-                String(rec.guardian_phone || ''),
-                String(rec.address || ''),
-                String(rec.school_grade || ''),
-                String(rec.enrolled_at || now.slice(0, 10)),
-                String(rec.previous_memorization || ''),
-                String(rec.tajweed_level || ''),
-                String(rec.status || 'منتظم'),
-                String(rec.notes || ''),
-                JSON.stringify(rec.transfer_history || []),
-                String(rec.created_at || now),
-                now,
-              ]
-            );
+            const targetCenterId = existingStudent?.center_id || String(rec.center_id || actor.center_id || '');
+            if (!checkCenter(targetCenterId)) throw new Error('تجاوز نطاق المركز');
+            if (actor.role === 'teacher' && actor.linked_entity_id && existingStudent) {
+              const owned = queryOne<{ id: string }>(
+                currentDb,
+                'SELECT id FROM students WHERE id = ? AND (teacher_id = ? OR circle_id IN (SELECT id FROM circles WHERE teacher_id = ? OR substitute_teacher_id = ?)) AND deleted = 0',
+                [recId, actor.linked_entity_id, actor.linked_entity_id, actor.linked_entity_id]
+              );
+              if (!owned) throw new Error('لا يمكنك حذف طالب غير مسند إلى حلقاتك');
+            }
+            if (existingStudent) {
+              runSql(currentDb, 'UPDATE students SET deleted = 1, updated_at = ?, version = version + 1 WHERE id = ?', [now, recId]);
+              runSql(currentDb, 'UPDATE attendance_records SET deleted = 1, updated_at = ?, version = version + 1 WHERE student_id = ? AND deleted = 0', [now, recId]);
+              runSql(currentDb, 'UPDATE recitations SET deleted = 1, updated_at = ?, version = version + 1 WHERE student_id = ? AND deleted = 0', [now, recId]);
+              runSql(currentDb, 'UPDATE exam_results SET deleted = 1, updated_at = ?, version = version + 1 WHERE student_id = ? AND deleted = 0', [now, recId]);
+              runSql(currentDb, "UPDATE memorization_plans SET deleted = 1, updated_at = ?, version = version + 1 WHERE target_type = 'student' AND target_id = ? AND deleted = 0", [now, recId]);
+              runSql(currentDb, 'UPDATE certificates SET deleted = 1, updated_at = ?, version = version + 1 WHERE student_id = ? AND deleted = 0', [now, recId]);
+              runSql(
+                currentDb,
+                "UPDATE users SET deleted = 1, status = 'موقوف', updated_at = ?, version = version + 1 WHERE role = 'student' AND linked_entity_id = ? AND deleted = 0",
+                [now, recId]
+              );
+            }
+            appendAuditLog(currentDb, {
+              userId: actor.id,
+              userName: actor.full_name,
+              centerId: targetCenterId || actor.center_id,
+              action: 'حذف طالب',
+              entityType: 'student',
+              entityId: recId,
+              afterValue: existingStudent?.full_name || String(rec.full_name || ''),
+              deviceId: device_id,
+            });
+            appliedIds.push(m.id);
+            continue;
           }
+          const effectiveCenterId = String(rec.center_id || actor.center_id || '');
+          if (!checkCenter(effectiveCenterId)) throw new Error('تجاوز نطاق المركز');
+          const dup = queryOne<{ id: string }>(
+            currentDb,
+            'SELECT id FROM students WHERE national_id = ? AND deleted = 0 AND id != ?',
+            [String(rec.national_id || ''), recId]
+          );
+          if (dup) throw new Error('رقم الهوية مسجل لطالب آخر');
+
+          let resolvedTeacherId: string | null = rec.teacher_id ? String(rec.teacher_id) : null;
+          const resolvedCircleId: string | null = rec.circle_id ? String(rec.circle_id) : null;
+          if (actor.role === 'teacher' && actor.linked_entity_id) {
+            const ownsCircle = resolvedCircleId
+              ? queryOne<{ id: string }>(
+                  currentDb,
+                  'SELECT id FROM circles WHERE id = ? AND (teacher_id = ? OR substitute_teacher_id = ?) AND deleted = 0',
+                  [resolvedCircleId, actor.linked_entity_id, actor.linked_entity_id]
+                )
+              : null;
+            if (!resolvedTeacherId || (!ownsCircle && resolvedTeacherId !== actor.linked_entity_id)) {
+              resolvedTeacherId = actor.linked_entity_id;
+            }
+          }
+
+          runSql(
+            currentDb,
+            `INSERT INTO students (id, center_id, full_name, national_id, birth_date, phone, teacher_id, circle_id, photo_url, guardian_name, guardian_phone, address, school_grade, enrolled_at, previous_memorization, tajweed_level, status, notes, transfer_history, version, created_at, updated_at, deleted)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0)
+             ON CONFLICT(id) DO UPDATE SET center_id=excluded.center_id, full_name=excluded.full_name, national_id=excluded.national_id, birth_date=excluded.birth_date, phone=excluded.phone, teacher_id=excluded.teacher_id, circle_id=excluded.circle_id, photo_url=excluded.photo_url, guardian_name=excluded.guardian_name, guardian_phone=excluded.guardian_phone, address=excluded.address, school_grade=excluded.school_grade, enrolled_at=excluded.enrolled_at, previous_memorization=excluded.previous_memorization, tajweed_level=excluded.tajweed_level, status=excluded.status, notes=excluded.notes, transfer_history=excluded.transfer_history, version=students.version+1, updated_at=excluded.updated_at, deleted=0`,
+            [
+              recId,
+              effectiveCenterId,
+              String(rec.full_name || ''),
+              String(rec.national_id || ''),
+              String(rec.birth_date || ''),
+              String(rec.phone || ''),
+              resolvedTeacherId,
+              resolvedCircleId,
+              String(rec.photo_url || ''),
+              String(rec.guardian_name || ''),
+              String(rec.guardian_phone || ''),
+              String(rec.address || ''),
+              String(rec.school_grade || ''),
+              String(rec.enrolled_at || now.slice(0, 10)),
+              String(rec.previous_memorization || ''),
+              String(rec.tajweed_level || ''),
+              String(rec.status || 'منتظم'),
+              String(rec.notes || ''),
+              JSON.stringify(rec.transfer_history || []),
+              String(rec.created_at || now),
+              now,
+            ]
+          );
           appendAuditLog(currentDb, {
             userId: actor.id,
             userName: actor.full_name,
-            centerId: String(rec.center_id || actor.center_id),
-            action: m.op === 'delete' ? 'أرشفة طالب' : 'حفظ بيانات طالب',
+            centerId: effectiveCenterId || actor.center_id,
+            action: 'حفظ بيانات طالب',
             entityType: 'student',
             entityId: recId,
             afterValue: String(rec.full_name || ''),
@@ -875,10 +1254,38 @@ async function startServer() {
           appliedIds.push(m.id);
         } else if (m.table === 'teachers') {
           if (!checkPerm('manage_teachers')) throw new Error('غير مصرح بإدارة المحفظين');
-          if (!checkCenter(rec.center_id)) throw new Error('تجاوز نطاق المركز');
           if (m.op === 'delete') {
-            runSql(currentDb, 'UPDATE teachers SET deleted = 1, updated_at = ?, version = version + 1 WHERE id = ?', [now, recId]);
+            const existingTeacher = queryOne<{ id: string; center_id: string; full_name: string }>(
+              currentDb,
+              'SELECT id, center_id, full_name FROM teachers WHERE id = ? AND deleted = 0',
+              [recId]
+            );
+            const targetCenterId = existingTeacher?.center_id || String(rec.center_id || actor.center_id || '');
+            if (!checkCenter(targetCenterId)) throw new Error('تجاوز نطاق المركز');
+            if (existingTeacher) {
+              runSql(currentDb, 'UPDATE teachers SET deleted = 1, updated_at = ?, version = version + 1 WHERE id = ?', [now, recId]);
+              runSql(currentDb, 'UPDATE circles SET teacher_id = NULL, updated_at = ?, version = version + 1 WHERE teacher_id = ? AND deleted = 0', [now, recId]);
+              runSql(currentDb, 'UPDATE circles SET substitute_teacher_id = NULL, updated_at = ?, version = version + 1 WHERE substitute_teacher_id = ? AND deleted = 0', [now, recId]);
+              runSql(currentDb, 'UPDATE students SET teacher_id = NULL, updated_at = ?, version = version + 1 WHERE teacher_id = ? AND deleted = 0', [now, recId]);
+              runSql(
+                currentDb,
+                "UPDATE users SET deleted = 1, status = 'موقوف', updated_at = ?, version = version + 1 WHERE role = 'teacher' AND linked_entity_id = ? AND deleted = 0",
+                [now, recId]
+              );
+            }
+            appendAuditLog(currentDb, {
+              userId: actor.id,
+              userName: actor.full_name,
+              centerId: targetCenterId || actor.center_id,
+              action: 'حذف محفظ',
+              entityType: 'teacher',
+              entityId: recId,
+              afterValue: existingTeacher?.full_name || String(rec.full_name || ''),
+              deviceId: device_id,
+            });
+            appliedIds.push(m.id);
           } else {
+            if (!checkCenter(rec.center_id)) throw new Error('تجاوز نطاق المركز');
             runSql(
               currentDb,
               `INSERT INTO teachers (id, center_id, full_name, national_id, birth_date, phone, qiraat_courses, academic_qualification, ijazat, memorization_amount, experience_years, start_date, training_courses, employment_status, notes, version, created_at, updated_at, deleted)
@@ -904,24 +1311,46 @@ async function startServer() {
                 now,
               ]
             );
+            appendAuditLog(currentDb, {
+              userId: actor.id,
+              userName: actor.full_name,
+              centerId: String(rec.center_id || actor.center_id),
+              action: 'حفظ بيانات محفظ',
+              entityType: 'teacher',
+              entityId: recId,
+              afterValue: String(rec.full_name || ''),
+              deviceId: device_id,
+            });
+            appliedIds.push(m.id);
           }
-          appendAuditLog(currentDb, {
-            userId: actor.id,
-            userName: actor.full_name,
-            centerId: String(rec.center_id || actor.center_id),
-            action: m.op === 'delete' ? 'أرشفة محفظ' : 'حفظ بيانات محفظ',
-            entityType: 'teacher',
-            entityId: recId,
-            afterValue: String(rec.full_name || ''),
-            deviceId: device_id,
-          });
-          appliedIds.push(m.id);
         } else if (m.table === 'circles') {
           if (!checkPerm('manage_circles')) throw new Error('غير مصرح بإدارة الحلقات');
-          if (!checkCenter(rec.center_id)) throw new Error('تجاوز نطاق المركز');
           if (m.op === 'delete') {
-            runSql(currentDb, 'UPDATE circles SET deleted = 1, updated_at = ?, version = version + 1 WHERE id = ?', [now, recId]);
+            const existingCircle = queryOne<{ id: string; center_id: string; name: string }>(
+              currentDb,
+              'SELECT id, center_id, name FROM circles WHERE id = ? AND deleted = 0',
+              [recId]
+            );
+            const targetCenterId = existingCircle?.center_id || String(rec.center_id || actor.center_id || '');
+            if (!checkCenter(targetCenterId)) throw new Error('تجاوز نطاق المركز');
+            if (existingCircle) {
+              runSql(currentDb, 'UPDATE circles SET deleted = 1, updated_at = ?, version = version + 1 WHERE id = ?', [now, recId]);
+              runSql(currentDb, 'UPDATE students SET circle_id = NULL, updated_at = ?, version = version + 1 WHERE circle_id = ? AND deleted = 0', [now, recId]);
+              runSql(currentDb, "UPDATE memorization_plans SET deleted = 1, updated_at = ?, version = version + 1 WHERE target_type = 'circle' AND target_id = ? AND deleted = 0", [now, recId]);
+            }
+            appendAuditLog(currentDb, {
+              userId: actor.id,
+              userName: actor.full_name,
+              centerId: targetCenterId || actor.center_id,
+              action: 'حذف حلقة',
+              entityType: 'circle',
+              entityId: recId,
+              afterValue: existingCircle?.name || String(rec.name || ''),
+              deviceId: device_id,
+            });
+            appliedIds.push(m.id);
           } else {
+            if (!checkCenter(rec.center_id)) throw new Error('تجاوز نطاق المركز');
             runSql(
               currentDb,
               `INSERT INTO circles (id, code, name, center_id, teacher_id, substitute_teacher_id, age_group, quran_level, work_days, start_time, end_time, location, max_capacity, status, plan_summary, version, created_at, updated_at, deleted)
@@ -947,76 +1376,142 @@ async function startServer() {
                 now,
               ]
             );
+            appendAuditLog(currentDb, {
+              userId: actor.id,
+              userName: actor.full_name,
+              centerId: String(rec.center_id || actor.center_id),
+              action: 'حفظ بيانات حلقة',
+              entityType: 'circle',
+              entityId: recId,
+              afterValue: String(rec.name || ''),
+              deviceId: device_id,
+            });
+            appliedIds.push(m.id);
           }
-          appendAuditLog(currentDb, {
-            userId: actor.id,
-            userName: actor.full_name,
-            centerId: String(rec.center_id || actor.center_id),
-            action: m.op === 'delete' ? 'حذف حلقة' : 'حفظ بيانات حلقة',
-            entityType: 'circle',
-            entityId: recId,
-            afterValue: String(rec.name || ''),
-            deviceId: device_id,
-          });
-          appliedIds.push(m.id);
         } else if (m.table === 'attendance_sessions') {
           if (!checkPerm('manage_attendance')) throw new Error('غير مصرح بتسجيل الحضور');
-          if (!checkCenter(rec.center_id)) throw new Error('تجاوز نطاق المركز');
-          runSql(
-            currentDb,
-            `INSERT INTO attendance_sessions (id, center_id, circle_id, date, recorded_by, notes, version, created_at, updated_at, deleted)
-             VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, 0)
-             ON CONFLICT(circle_id, date) DO UPDATE SET recorded_by=excluded.recorded_by, notes=excluded.notes, version=attendance_sessions.version+1, updated_at=excluded.updated_at, deleted=0`,
-            [
-              recId,
-              String(rec.center_id || ''),
-              String(rec.circle_id || ''),
-              String(rec.date || ''),
-              String(rec.recorded_by || actor.full_name),
-              String(rec.notes || ''),
-              String(rec.created_at || now),
-              now,
-            ]
-          );
+          if (m.op === 'delete') {
+            const existingSession = queryOne<{ id: string; center_id: string; date: string }>(
+              currentDb,
+              'SELECT id, center_id, date FROM attendance_sessions WHERE id = ? AND deleted = 0',
+              [recId]
+            );
+            const targetCenterId = existingSession?.center_id || String(rec.center_id || actor.center_id || '');
+            if (!checkCenter(targetCenterId)) throw new Error('تجاوز نطاق المركز');
+            if (existingSession) {
+              runSql(currentDb, 'UPDATE attendance_sessions SET deleted = 1, updated_at = ?, version = version + 1 WHERE id = ?', [now, recId]);
+              runSql(currentDb, 'UPDATE attendance_records SET deleted = 1, updated_at = ?, version = version + 1 WHERE session_id = ? AND deleted = 0', [now, recId]);
+            }
+            appendAuditLog(currentDb, {
+              userId: actor.id,
+              userName: actor.full_name,
+              centerId: targetCenterId || actor.center_id,
+              action: 'حذف كشف حضور',
+              entityType: 'attendance_session',
+              entityId: recId,
+              afterValue: existingSession?.date || String(rec.date || ''),
+              deviceId: device_id,
+            });
+          } else {
+            if (!checkCenter(rec.center_id)) throw new Error('تجاوز نطاق المركز');
+            runSql(
+              currentDb,
+              `INSERT INTO attendance_sessions (id, center_id, circle_id, date, recorded_by, notes, version, created_at, updated_at, deleted)
+               VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, 0)
+               ON CONFLICT(circle_id, date) DO UPDATE SET recorded_by=excluded.recorded_by, notes=excluded.notes, version=attendance_sessions.version+1, updated_at=excluded.updated_at, deleted=0`,
+              [
+                recId,
+                String(rec.center_id || ''),
+                String(rec.circle_id || ''),
+                String(rec.date || ''),
+                String(rec.recorded_by || actor.full_name),
+                String(rec.notes || ''),
+                String(rec.created_at || now),
+                now,
+              ]
+            );
+          }
           appliedIds.push(m.id);
         } else if (m.table === 'attendance_records') {
           if (!checkPerm('manage_attendance')) throw new Error('غير مصرح بتسجيل الحضور');
-          if (!checkCenter(rec.center_id)) throw new Error('تجاوز نطاق المركز');
-          runSql(
-            currentDb,
-            `INSERT INTO attendance_records (id, session_id, center_id, circle_id, student_id, date, status, reason, version, created_at, updated_at, deleted)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0)
-             ON CONFLICT(session_id, student_id) DO UPDATE SET status=excluded.status, reason=excluded.reason, version=attendance_records.version+1, updated_at=excluded.updated_at, deleted=0`,
-            [
-              recId,
-              String(rec.session_id || ''),
-              String(rec.center_id || ''),
-              String(rec.circle_id || ''),
-              String(rec.student_id || ''),
-              String(rec.date || ''),
-              String(rec.status || 'حاضر'),
-              String(rec.reason || ''),
-              String(rec.created_at || now),
-              now,
-            ]
-          );
+          if (m.op === 'delete') {
+            const existingAtt = queryOne<{ id: string; center_id: string }>(
+              currentDb,
+              'SELECT id, center_id FROM attendance_records WHERE id = ? AND deleted = 0',
+              [recId]
+            );
+            const targetCenterId = existingAtt?.center_id || String(rec.center_id || actor.center_id || '');
+            if (!checkCenter(targetCenterId)) throw new Error('تجاوز نطاق المركز');
+            if (existingAtt) {
+              runSql(currentDb, 'UPDATE attendance_records SET deleted = 1, updated_at = ?, version = version + 1 WHERE id = ?', [now, recId]);
+            }
+          } else {
+            if (!checkCenter(rec.center_id)) throw new Error('تجاوز نطاق المركز');
+            runSql(
+              currentDb,
+              `INSERT INTO attendance_records (id, session_id, center_id, circle_id, student_id, date, status, reason, version, created_at, updated_at, deleted)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0)
+               ON CONFLICT(session_id, student_id) DO UPDATE SET status=excluded.status, reason=excluded.reason, version=attendance_records.version+1, updated_at=excluded.updated_at, deleted=0`,
+              [
+                recId,
+                String(rec.session_id || ''),
+                String(rec.center_id || ''),
+                String(rec.circle_id || ''),
+                String(rec.student_id || ''),
+                String(rec.date || ''),
+                String(rec.status || 'حاضر'),
+                String(rec.reason || ''),
+                String(rec.created_at || now),
+                now,
+              ]
+            );
+          }
           appliedIds.push(m.id);
         } else if (m.table === 'recitations') {
           if (!checkPerm('manage_recitations')) throw new Error('غير مصرح بتسجيل التسميع');
-          if (!checkCenter(rec.center_id)) throw new Error('تجاوز نطاق المركز');
-          const surahNum = Number(rec.surah_number);
-          const fromAyah = Number(rec.from_ayah);
-          const toAyah = Number(rec.to_ayah);
-          const ayahErr = validateAyahRange(surahNum, fromAyah, toAyah);
-          if (ayahErr) throw new Error(ayahErr);
           if (m.op === 'delete') {
-            runSql(currentDb, 'UPDATE recitations SET deleted = 1, updated_at = ? WHERE id = ?', [now, recId]);
+            const existingRec = queryOne<{ id: string; center_id: string; surah_number: number; from_ayah: number; to_ayah: number }>(
+              currentDb,
+              'SELECT id, center_id, surah_number, from_ayah, to_ayah FROM recitations WHERE id = ? AND deleted = 0',
+              [recId]
+            );
+            const targetCenterId = existingRec?.center_id || String(rec.center_id || actor.center_id || '');
+            if (!checkCenter(targetCenterId)) throw new Error('تجاوز نطاق المركز');
+            if (existingRec) {
+              runSql(currentDb, 'UPDATE recitations SET deleted = 1, updated_at = ?, version = version + 1 WHERE id = ?', [now, recId]);
+            }
+            appendAuditLog(currentDb, {
+              userId: actor.id,
+              userName: actor.full_name,
+              centerId: targetCenterId || actor.center_id,
+              action: 'حذف سجل تسميع يومي',
+              entityType: 'recitation',
+              entityId: recId,
+              afterValue: existingRec ? `سورة ${existingRec.surah_number} (${existingRec.from_ayah}-${existingRec.to_ayah})` : '',
+              deviceId: device_id,
+            });
+            appliedIds.push(m.id);
           } else {
+            if (!checkCenter(rec.center_id)) throw new Error('تجاوز نطاق المركز');
+            const surahNum = Number(rec.surah_number);
+            const fromAyah = Number(rec.from_ayah);
+            const toAyah = Number(rec.to_ayah);
+            const ayahErr = validateAyahRange(surahNum, fromAyah, toAyah);
+            if (ayahErr) throw new Error(ayahErr);
+            const recTypeStr = String(rec.type || 'حفظ جديد');
+            const ratingStr = String(rec.rating || 'ممتاز');
+            const explicitPages = Number(rec.pages_count || 0);
+            const computedPages =
+              recTypeStr === 'حفظ جديد' && ratingStr !== 'لم يسمّع'
+                ? explicitPages > 0
+                  ? Number(explicitPages.toFixed(2))
+                  : calculateRecitationPages(surahNum, fromAyah, toAyah)
+                : 0;
             runSql(
               currentDb,
-              `INSERT INTO recitations (id, center_id, circle_id, student_id, teacher_id, date, surah_number, from_ayah, to_ayah, type, mem_errors, tajweed_errors, prompts_count, mem_score, tajweed_score, rating, notes, next_homework, version, created_at, updated_at, deleted)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0)
-               ON CONFLICT(id) DO UPDATE SET surah_number=excluded.surah_number, from_ayah=excluded.from_ayah, to_ayah=excluded.to_ayah, type=excluded.type, mem_errors=excluded.mem_errors, tajweed_errors=excluded.tajweed_errors, prompts_count=excluded.prompts_count, mem_score=excluded.mem_score, tajweed_score=excluded.tajweed_score, rating=excluded.rating, notes=excluded.notes, next_homework=excluded.next_homework, version=recitations.version+1, updated_at=excluded.updated_at, deleted=0`,
+              `INSERT INTO recitations (id, center_id, circle_id, student_id, teacher_id, date, surah_number, from_ayah, to_ayah, type, mem_errors, tajweed_errors, prompts_count, mem_score, tajweed_score, rating, pages_count, notes, next_homework, version, created_at, updated_at, deleted)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0)
+               ON CONFLICT(id) DO UPDATE SET surah_number=excluded.surah_number, from_ayah=excluded.from_ayah, to_ayah=excluded.to_ayah, type=excluded.type, mem_errors=excluded.mem_errors, tajweed_errors=excluded.tajweed_errors, prompts_count=excluded.prompts_count, mem_score=excluded.mem_score, tajweed_score=excluded.tajweed_score, rating=excluded.rating, pages_count=excluded.pages_count, notes=excluded.notes, next_homework=excluded.next_homework, version=recitations.version+1, updated_at=excluded.updated_at, deleted=0`,
               [
                 recId,
                 String(rec.center_id || ''),
@@ -1027,37 +1522,57 @@ async function startServer() {
                 surahNum,
                 fromAyah,
                 toAyah,
-                String(rec.type || 'حفظ جديد'),
+                recTypeStr,
                 Number(rec.mem_errors || 0),
                 Number(rec.tajweed_errors || 0),
                 Number(rec.prompts_count || 0),
                 Number(rec.mem_score || 100),
                 Number(rec.tajweed_score || 100),
-                String(rec.rating || 'ممتاز'),
+                ratingStr,
+                computedPages,
                 String(rec.notes || ''),
                 String(rec.next_homework || ''),
                 String(rec.created_at || now),
                 now,
               ]
             );
+            appendAuditLog(currentDb, {
+              userId: actor.id,
+              userName: actor.full_name,
+              centerId: String(rec.center_id || actor.center_id),
+              action: 'تسجيل/تعديل تسميع يومي',
+              entityType: 'recitation',
+              entityId: recId,
+              afterValue: `سورة ${surahNum} (${fromAyah}-${toAyah})${computedPages > 0 ? ` · ${computedPages} صفحة` : ''}`,
+              deviceId: device_id,
+            });
+            appliedIds.push(m.id);
           }
-          appendAuditLog(currentDb, {
-            userId: actor.id,
-            userName: actor.full_name,
-            centerId: String(rec.center_id || actor.center_id),
-            action: 'تسجيل/تعديل تسميع يومي',
-            entityType: 'recitation',
-            entityId: recId,
-            afterValue: `سورة ${surahNum} (${fromAyah}-${toAyah})`,
-            deviceId: device_id,
-          });
-          appliedIds.push(m.id);
         } else if (m.table === 'memorization_plans') {
           if (!checkPerm('manage_plans')) throw new Error('غير مصرح بإدارة الخطط');
-          if (!checkCenter(rec.center_id)) throw new Error('تجاوز نطاق المركز');
           if (m.op === 'delete') {
-            runSql(currentDb, 'UPDATE memorization_plans SET deleted = 1, updated_at = ? WHERE id = ?', [now, recId]);
+            const existingPlan = queryOne<{ id: string; center_id: string; name: string }>(
+              currentDb,
+              'SELECT id, center_id, name FROM memorization_plans WHERE id = ? AND deleted = 0',
+              [recId]
+            );
+            const targetCenterId = existingPlan?.center_id || String(rec.center_id || actor.center_id || '');
+            if (!checkCenter(targetCenterId)) throw new Error('تجاوز نطاق المركز');
+            if (existingPlan) {
+              runSql(currentDb, 'UPDATE memorization_plans SET deleted = 1, updated_at = ?, version = version + 1 WHERE id = ?', [now, recId]);
+            }
+            appendAuditLog(currentDb, {
+              userId: actor.id,
+              userName: actor.full_name,
+              centerId: targetCenterId || actor.center_id,
+              action: 'حذف خطة حفظ',
+              entityType: 'memorization_plan',
+              entityId: recId,
+              afterValue: existingPlan?.name || String(rec.name || ''),
+              deviceId: device_id,
+            });
           } else {
+            if (!checkCenter(rec.center_id)) throw new Error('تجاوز نطاق المركز');
             runSql(
               currentDb,
               `INSERT INTO memorization_plans (id, center_id, name, target_type, target_id, start_date, end_date, target_amount, daily_mem, daily_review, weekly_goal, monthly_goal, recitation_days, progress_percent, status, version, created_at, updated_at, deleted)
@@ -1087,285 +1602,558 @@ async function startServer() {
           appliedIds.push(m.id);
         } else if (m.table === 'exams') {
           if (!checkPerm('manage_exams')) throw new Error('غير مصرح بإدارة الاختبارات');
-          if (!checkCenter(rec.center_id)) throw new Error('تجاوز نطاق المركز');
-          runSql(
-            currentDb,
-            `INSERT INTO exams (id, center_id, circle_id, name, type, syllabus, date, examiner_name, total_score, passing_score, status, version, created_at, updated_at, deleted)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0)
-             ON CONFLICT(id) DO UPDATE SET name=excluded.name, type=excluded.type, syllabus=excluded.syllabus, date=excluded.date, examiner_name=excluded.examiner_name, total_score=excluded.total_score, passing_score=excluded.passing_score, status=excluded.status, version=exams.version+1, updated_at=excluded.updated_at, deleted=0`,
-            [
-              recId,
-              String(rec.center_id || ''),
-              rec.circle_id ? String(rec.circle_id) : null,
-              String(rec.name || ''),
-              String(rec.type || 'اختبار حفظ'),
-              String(rec.syllabus || ''),
-              String(rec.date || ''),
-              String(rec.examiner_name || ''),
-              Number(rec.total_score || 100),
-              Number(rec.passing_score || 60),
-              String(rec.status || 'مجدول'),
-              String(rec.created_at || now),
-              now,
-            ]
-          );
+          if (m.op === 'delete') {
+            const existingExam = queryOne<{ id: string; center_id: string; name: string }>(
+              currentDb,
+              'SELECT id, center_id, name FROM exams WHERE id = ? AND deleted = 0',
+              [recId]
+            );
+            const targetCenterId = existingExam?.center_id || String(rec.center_id || actor.center_id || '');
+            if (!checkCenter(targetCenterId)) throw new Error('تجاوز نطاق المركز');
+            if (existingExam) {
+              runSql(currentDb, 'UPDATE exams SET deleted = 1, updated_at = ?, version = version + 1 WHERE id = ?', [now, recId]);
+              runSql(currentDb, 'UPDATE exam_results SET deleted = 1, updated_at = ?, version = version + 1 WHERE exam_id = ? AND deleted = 0', [now, recId]);
+            }
+            appendAuditLog(currentDb, {
+              userId: actor.id,
+              userName: actor.full_name,
+              centerId: targetCenterId || actor.center_id,
+              action: 'حذف اختبار',
+              entityType: 'exam',
+              entityId: recId,
+              afterValue: existingExam?.name || String(rec.name || ''),
+              deviceId: device_id,
+            });
+          } else {
+            if (!checkCenter(rec.center_id)) throw new Error('تجاوز نطاق المركز');
+            runSql(
+              currentDb,
+              `INSERT INTO exams (id, center_id, circle_id, name, type, syllabus, date, examiner_name, total_score, passing_score, status, version, created_at, updated_at, deleted)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0)
+               ON CONFLICT(id) DO UPDATE SET name=excluded.name, type=excluded.type, syllabus=excluded.syllabus, date=excluded.date, examiner_name=excluded.examiner_name, total_score=excluded.total_score, passing_score=excluded.passing_score, status=excluded.status, version=exams.version+1, updated_at=excluded.updated_at, deleted=0`,
+              [
+                recId,
+                String(rec.center_id || ''),
+                rec.circle_id ? String(rec.circle_id) : null,
+                String(rec.name || ''),
+                String(rec.type || 'اختبار حفظ'),
+                String(rec.syllabus || ''),
+                String(rec.date || ''),
+                String(rec.examiner_name || ''),
+                Number(rec.total_score || 100),
+                Number(rec.passing_score || 60),
+                String(rec.status || 'مجدول'),
+                String(rec.created_at || now),
+                now,
+              ]
+            );
+          }
           appliedIds.push(m.id);
         } else if (m.table === 'exam_results') {
           if (!checkPerm('manage_exams')) throw new Error('غير مصرح برصد النتائج');
-          if (!checkCenter(rec.center_id)) throw new Error('تجاوز نطاق المركز');
-          if (rec.status === 'معتمد' && !checkPerm('approve_exam_results')) {
-            throw new Error('غير مصرح باعتماد النتائج رسميًا');
+          if (m.op === 'delete') {
+            const existingResult = queryOne<{ id: string; center_id: string; grade: string; percentage: number }>(
+              currentDb,
+              'SELECT id, center_id, grade, percentage FROM exam_results WHERE id = ? AND deleted = 0',
+              [recId]
+            );
+            const targetCenterId = existingResult?.center_id || String(rec.center_id || actor.center_id || '');
+            if (!checkCenter(targetCenterId)) throw new Error('تجاوز نطاق المركز');
+            if (existingResult) {
+              runSql(currentDb, 'UPDATE exam_results SET deleted = 1, updated_at = ?, version = version + 1 WHERE id = ?', [now, recId]);
+            }
+            appendAuditLog(currentDb, {
+              userId: actor.id,
+              userName: actor.full_name,
+              centerId: targetCenterId || actor.center_id,
+              action: 'حذف نتيجة اختبار',
+              entityType: 'exam_result',
+              entityId: recId,
+              afterValue: existingResult ? `${existingResult.percentage}% (${existingResult.grade})` : '',
+              deviceId: device_id,
+            });
+          } else {
+            if (!checkCenter(rec.center_id)) throw new Error('تجاوز نطاق المركز');
+            if (rec.status === 'معتمد' && !checkPerm('approve_exam_results')) {
+              throw new Error('غير مصرح باعتماد النتائج رسميًا');
+            }
+            runSql(
+              currentDb,
+              `INSERT INTO exam_results (id, exam_id, center_id, student_id, mem_score, tajweed_score, performance_score, total_score, percentage, grade, passed, status, examiner_notes, version, created_at, updated_at, deleted)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0)
+               ON CONFLICT(exam_id, student_id) DO UPDATE SET mem_score=excluded.mem_score, tajweed_score=excluded.tajweed_score, performance_score=excluded.performance_score, total_score=excluded.total_score, percentage=excluded.percentage, grade=excluded.grade, passed=excluded.passed, status=excluded.status, examiner_notes=excluded.examiner_notes, version=exam_results.version+1, updated_at=excluded.updated_at, deleted=0`,
+              [
+                recId,
+                String(rec.exam_id || ''),
+                String(rec.center_id || ''),
+                String(rec.student_id || ''),
+                Number(rec.mem_score || 0),
+                Number(rec.tajweed_score || 0),
+                Number(rec.performance_score || 0),
+                Number(rec.total_score || 0),
+                Number(rec.percentage || 0),
+                String(rec.grade || ''),
+                Number(rec.passed || 0),
+                String(rec.status || 'مسودة'),
+                String(rec.examiner_notes || ''),
+                String(rec.created_at || now),
+                now,
+              ]
+            );
+            appendAuditLog(currentDb, {
+              userId: actor.id,
+              userName: actor.full_name,
+              centerId: String(rec.center_id || actor.center_id),
+              action: rec.status === 'معتمد' ? 'اعتماد نتيجة اختبار رسميًا' : 'حفظ مسودة نتيجة اختبار',
+              entityType: 'exam_result',
+              entityId: recId,
+              afterValue: `${rec.percentage}% (${rec.grade})`,
+              deviceId: device_id,
+            });
           }
-          runSql(
-            currentDb,
-            `INSERT INTO exam_results (id, exam_id, center_id, student_id, mem_score, tajweed_score, performance_score, total_score, percentage, grade, passed, status, examiner_notes, version, created_at, updated_at, deleted)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0)
-             ON CONFLICT(exam_id, student_id) DO UPDATE SET mem_score=excluded.mem_score, tajweed_score=excluded.tajweed_score, performance_score=excluded.performance_score, total_score=excluded.total_score, percentage=excluded.percentage, grade=excluded.grade, passed=excluded.passed, status=excluded.status, examiner_notes=excluded.examiner_notes, version=exam_results.version+1, updated_at=excluded.updated_at, deleted=0`,
-            [
-              recId,
-              String(rec.exam_id || ''),
-              String(rec.center_id || ''),
-              String(rec.student_id || ''),
-              Number(rec.mem_score || 0),
-              Number(rec.tajweed_score || 0),
-              Number(rec.performance_score || 0),
-              Number(rec.total_score || 0),
-              Number(rec.percentage || 0),
-              String(rec.grade || ''),
-              Number(rec.passed || 0),
-              String(rec.status || 'مسودة'),
-              String(rec.examiner_notes || ''),
-              String(rec.created_at || now),
-              now,
-            ]
-          );
-          appendAuditLog(currentDb, {
-            userId: actor.id,
-            userName: actor.full_name,
-            centerId: String(rec.center_id || actor.center_id),
-            action: rec.status === 'معتمد' ? 'اعتماد نتيجة اختبار رسميًا' : 'حفظ مسودة نتيجة اختبار',
-            entityType: 'exam_result',
-            entityId: recId,
-            afterValue: `${rec.percentage}% (${rec.grade})`,
-            deviceId: device_id,
-          });
           appliedIds.push(m.id);
         } else if (m.table === 'certificates') {
           if (!checkPerm('issue_certificates')) throw new Error('غير مصرح بإصدار الشهادات');
-          if (!checkCenter(rec.center_id)) throw new Error('تجاوز نطاق المركز');
-          runSql(
-            currentDb,
-            `INSERT INTO certificates (id, center_id, student_id, exam_id, serial_number, type, template_id, recipient_name, center_name, title, body_text, reason, score, grade, issue_date, teacher_name, examiner_name, director_name, include_stamp, version, created_at, updated_at, deleted)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0)
-             ON CONFLICT(id) DO UPDATE SET template_id=excluded.template_id, recipient_name=excluded.recipient_name, title=excluded.title, body_text=excluded.body_text, reason=excluded.reason, score=excluded.score, grade=excluded.grade, version=certificates.version+1, updated_at=excluded.updated_at, deleted=0`,
-            [
-              recId,
-              String(rec.center_id || ''),
-              rec.student_id ? String(rec.student_id) : null,
-              rec.exam_id ? String(rec.exam_id) : null,
-              String(rec.serial_number || `ITQ-${Date.now()}`),
-              String(rec.type || 'شهادة نجاح'),
-              String(rec.template_id || 'emerald_royal'),
-              String(rec.recipient_name || ''),
-              String(rec.center_name || ''),
-              String(rec.title || ''),
-              String(rec.body_text || ''),
-              String(rec.reason || ''),
-              String(rec.score || ''),
-              String(rec.grade || ''),
-              String(rec.issue_date || now.slice(0, 10)),
-              String(rec.teacher_name || ''),
-              String(rec.examiner_name || ''),
-              String(rec.director_name || ''),
-              Number(rec.include_stamp ?? 1),
-              String(rec.created_at || now),
-              now,
-            ]
-          );
-          appendAuditLog(currentDb, {
-            userId: actor.id,
-            userName: actor.full_name,
-            centerId: String(rec.center_id || actor.center_id),
-            action: 'إصدار شهادة إلكترونية',
-            entityType: 'certificate',
-            entityId: recId,
-            afterValue: `${rec.serial_number} - ${rec.recipient_name}`,
-            deviceId: device_id,
-          });
+          if (m.op === 'delete') {
+            const existingCert = queryOne<{ id: string; center_id: string; serial_number: string; recipient_name: string }>(
+              currentDb,
+              'SELECT id, center_id, serial_number, recipient_name FROM certificates WHERE id = ? AND deleted = 0',
+              [recId]
+            );
+            const targetCenterId = existingCert?.center_id || String(rec.center_id || actor.center_id || '');
+            if (!checkCenter(targetCenterId)) throw new Error('تجاوز نطاق المركز');
+            if (existingCert) {
+              runSql(currentDb, 'UPDATE certificates SET deleted = 1, updated_at = ?, version = version + 1 WHERE id = ?', [now, recId]);
+            }
+            appendAuditLog(currentDb, {
+              userId: actor.id,
+              userName: actor.full_name,
+              centerId: targetCenterId || actor.center_id,
+              action: 'حذف شهادة إلكترونية',
+              entityType: 'certificate',
+              entityId: recId,
+              afterValue: existingCert ? `${existingCert.serial_number} - ${existingCert.recipient_name}` : '',
+              deviceId: device_id,
+            });
+          } else {
+            if (!checkCenter(rec.center_id)) throw new Error('تجاوز نطاق المركز');
+            const rawStyleConfig = rec.style_config && typeof rec.style_config === 'object' ? rec.style_config : {};
+            const styleConfigStr = JSON.stringify(rawStyleConfig);
+            if (styleConfigStr.length > 2_500_000) throw new Error('حجم تنسيق أو شعار الشهادة يتجاوز الحد المسموح');
+            runSql(
+              currentDb,
+              `INSERT INTO certificates (id, center_id, student_id, exam_id, serial_number, type, template_id, recipient_name, center_name, title, body_text, reason, course_or_competition, score, grade, issue_date, teacher_name, examiner_name, director_name, include_stamp, style_config, version, created_at, updated_at, deleted)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0)
+               ON CONFLICT(id) DO UPDATE SET type=excluded.type, template_id=excluded.template_id, recipient_name=excluded.recipient_name, center_name=excluded.center_name, title=excluded.title, body_text=excluded.body_text, reason=excluded.reason, course_or_competition=excluded.course_or_competition, score=excluded.score, grade=excluded.grade, issue_date=excluded.issue_date, teacher_name=excluded.teacher_name, examiner_name=excluded.examiner_name, director_name=excluded.director_name, include_stamp=excluded.include_stamp, style_config=excluded.style_config, version=certificates.version+1, updated_at=excluded.updated_at, deleted=0`,
+              [
+                recId,
+                String(rec.center_id || ''),
+                rec.student_id ? String(rec.student_id) : null,
+                rec.exam_id ? String(rec.exam_id) : null,
+                String(rec.serial_number || `ITQ-${Date.now()}`),
+                String(rec.type || 'شهادة حفظ القرآن الكريم'),
+                String(rec.template_id || 'emerald_royal'),
+                String(rec.recipient_name || ''),
+                String(rec.center_name || ''),
+                String(rec.title || ''),
+                String(rec.body_text || ''),
+                String(rec.reason || ''),
+                String(rec.course_or_competition || ''),
+                String(rec.score || ''),
+                String(rec.grade || ''),
+                String(rec.issue_date || now.slice(0, 10)),
+                String(rec.teacher_name || ''),
+                String(rec.examiner_name || ''),
+                String(rec.director_name || ''),
+                Number(rec.include_stamp ?? 1),
+                styleConfigStr,
+                String(rec.created_at || now),
+                now,
+              ]
+            );
+            appendAuditLog(currentDb, {
+              userId: actor.id,
+              userName: actor.full_name,
+              centerId: String(rec.center_id || actor.center_id),
+              action: 'إصدار شهادة إلكترونية',
+              entityType: 'certificate',
+              entityId: recId,
+              afterValue: `${rec.serial_number} - ${rec.recipient_name}`,
+              deviceId: device_id,
+            });
+          }
           appliedIds.push(m.id);
         } else if (m.table === 'tasks') {
           if (!checkPerm('manage_admin_affairs')) throw new Error('غير مصرح بإدارة المهام');
-          runSql(
-            currentDb,
-            `INSERT INTO tasks (id, center_id, title, description, assignee_name, assigned_at, due_date, priority, progress, status, follow_up_notes, version, created_at, updated_at, deleted)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0)
-             ON CONFLICT(id) DO UPDATE SET title=excluded.title, description=excluded.description, assignee_name=excluded.assignee_name, due_date=excluded.due_date, priority=excluded.priority, progress=excluded.progress, status=excluded.status, follow_up_notes=excluded.follow_up_notes, version=tasks.version+1, updated_at=excluded.updated_at, deleted=0`,
-            [
-              recId,
-              String(rec.center_id || actor.center_id || 'ctr-ajami'),
-              String(rec.title || ''),
-              String(rec.description || ''),
-              String(rec.assignee_name || ''),
-              String(rec.assigned_at || now.slice(0, 10)),
-              String(rec.due_date || now.slice(0, 10)),
-              String(rec.priority || 'متوسطة'),
-              Number(rec.progress || 0),
-              String(rec.status || 'جديدة'),
-              String(rec.follow_up_notes || ''),
-              String(rec.created_at || now),
-              now,
-            ]
-          );
+          if (m.op === 'delete') {
+            const existingTask = queryOne<{ id: string; center_id: string; title: string }>(
+              currentDb,
+              'SELECT id, center_id, title FROM tasks WHERE id = ? AND deleted = 0',
+              [recId]
+            );
+            const targetCenterId = existingTask?.center_id || String(rec.center_id || actor.center_id || '');
+            if (!checkCenter(targetCenterId)) throw new Error('تجاوز نطاق المركز');
+            if (existingTask) {
+              runSql(currentDb, 'UPDATE tasks SET deleted = 1, updated_at = ?, version = version + 1 WHERE id = ?', [now, recId]);
+            }
+            appendAuditLog(currentDb, {
+              userId: actor.id,
+              userName: actor.full_name,
+              centerId: targetCenterId || actor.center_id,
+              action: 'حذف مهمة إدارية',
+              entityType: 'task',
+              entityId: recId,
+              afterValue: existingTask?.title || String(rec.title || ''),
+              deviceId: device_id,
+            });
+          } else {
+            const effectiveCenterId = String(rec.center_id || actor.center_id || 'ctr-ajami');
+            if (!checkCenter(effectiveCenterId)) throw new Error('تجاوز نطاق المركز');
+            runSql(
+              currentDb,
+              `INSERT INTO tasks (id, center_id, title, description, assignee_name, assigned_at, due_date, priority, progress, status, follow_up_notes, version, created_at, updated_at, deleted)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0)
+               ON CONFLICT(id) DO UPDATE SET title=excluded.title, description=excluded.description, assignee_name=excluded.assignee_name, due_date=excluded.due_date, priority=excluded.priority, progress=excluded.progress, status=excluded.status, follow_up_notes=excluded.follow_up_notes, version=tasks.version+1, updated_at=excluded.updated_at, deleted=0`,
+              [
+                recId,
+                effectiveCenterId,
+                String(rec.title || ''),
+                String(rec.description || ''),
+                String(rec.assignee_name || ''),
+                String(rec.assigned_at || now.slice(0, 10)),
+                String(rec.due_date || now.slice(0, 10)),
+                String(rec.priority || 'متوسطة'),
+                Number(rec.progress || 0),
+                String(rec.status || 'جديدة'),
+                String(rec.follow_up_notes || ''),
+                String(rec.created_at || now),
+                now,
+              ]
+            );
+          }
           appliedIds.push(m.id);
         } else if (m.table === 'meetings') {
           if (!checkPerm('manage_admin_affairs')) throw new Error('غير مصرح بإدارة الاجتماعات');
-          runSql(
-            currentDb,
-            `INSERT INTO meetings (id, center_id, title, date, location, attendees, absentees, agenda, minutes, decisions, recommendations, responsible, version, created_at, updated_at, deleted)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0)
-             ON CONFLICT(id) DO UPDATE SET title=excluded.title, date=excluded.date, location=excluded.location, attendees=excluded.attendees, absentees=excluded.absentees, agenda=excluded.agenda, minutes=excluded.minutes, decisions=excluded.decisions, recommendations=excluded.recommendations, responsible=excluded.responsible, version=meetings.version+1, updated_at=excluded.updated_at, deleted=0`,
-            [
-              recId,
-              String(rec.center_id || actor.center_id || 'ctr-ajami'),
-              String(rec.title || ''),
-              String(rec.date || ''),
-              String(rec.location || ''),
-              String(rec.attendees || ''),
-              String(rec.absentees || ''),
-              String(rec.agenda || ''),
-              String(rec.minutes || ''),
-              String(rec.decisions || ''),
-              String(rec.recommendations || ''),
-              String(rec.responsible || ''),
-              String(rec.created_at || now),
-              now,
-            ]
-          );
+          if (m.op === 'delete') {
+            const existingMeeting = queryOne<{ id: string; center_id: string; title: string }>(
+              currentDb,
+              'SELECT id, center_id, title FROM meetings WHERE id = ? AND deleted = 0',
+              [recId]
+            );
+            const targetCenterId = existingMeeting?.center_id || String(rec.center_id || actor.center_id || '');
+            if (!checkCenter(targetCenterId)) throw new Error('تجاوز نطاق المركز');
+            if (existingMeeting) {
+              runSql(currentDb, 'UPDATE meetings SET deleted = 1, updated_at = ?, version = version + 1 WHERE id = ?', [now, recId]);
+            }
+            appendAuditLog(currentDb, {
+              userId: actor.id,
+              userName: actor.full_name,
+              centerId: targetCenterId || actor.center_id,
+              action: 'حذف محضر اجتماع',
+              entityType: 'meeting',
+              entityId: recId,
+              afterValue: existingMeeting?.title || String(rec.title || ''),
+              deviceId: device_id,
+            });
+          } else {
+            const effectiveCenterId = String(rec.center_id || actor.center_id || 'ctr-ajami');
+            if (!checkCenter(effectiveCenterId)) throw new Error('تجاوز نطاق المركز');
+            runSql(
+              currentDb,
+              `INSERT INTO meetings (id, center_id, title, date, location, attendees, absentees, agenda, minutes, decisions, recommendations, responsible, version, created_at, updated_at, deleted)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0)
+               ON CONFLICT(id) DO UPDATE SET title=excluded.title, date=excluded.date, location=excluded.location, attendees=excluded.attendees, absentees=excluded.absentees, agenda=excluded.agenda, minutes=excluded.minutes, decisions=excluded.decisions, recommendations=excluded.recommendations, responsible=excluded.responsible, version=meetings.version+1, updated_at=excluded.updated_at, deleted=0`,
+              [
+                recId,
+                effectiveCenterId,
+                String(rec.title || ''),
+                String(rec.date || ''),
+                String(rec.location || ''),
+                String(rec.attendees || ''),
+                String(rec.absentees || ''),
+                String(rec.agenda || ''),
+                String(rec.minutes || ''),
+                String(rec.decisions || ''),
+                String(rec.recommendations || ''),
+                String(rec.responsible || ''),
+                String(rec.created_at || now),
+                now,
+              ]
+            );
+          }
           appliedIds.push(m.id);
         } else if (m.table === 'decisions') {
           if (!checkPerm('manage_admin_affairs')) throw new Error('غير مصرح بإدارة القرارات');
-          runSql(
-            currentDb,
-            `INSERT INTO decisions (id, center_id, decision_number, title, content, issuing_authority, target_audience, date, execution_status, version, created_at, updated_at, deleted)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0)
-             ON CONFLICT(id) DO UPDATE SET title=excluded.title, content=excluded.content, execution_status=excluded.execution_status, version=decisions.version+1, updated_at=excluded.updated_at, deleted=0`,
-            [
-              recId,
-              rec.center_id ? String(rec.center_id) : null,
-              String(rec.decision_number || ''),
-              String(rec.title || ''),
-              String(rec.content || ''),
-              String(rec.issuing_authority || ''),
-              String(rec.target_audience || ''),
-              String(rec.date || now.slice(0, 10)),
-              String(rec.execution_status || 'قيد التنفيذ'),
-              String(rec.created_at || now),
-              now,
-            ]
-          );
+          if (m.op === 'delete') {
+            const existingDecision = queryOne<{ id: string; center_id: string | null; title: string }>(
+              currentDb,
+              'SELECT id, center_id, title FROM decisions WHERE id = ? AND deleted = 0',
+              [recId]
+            );
+            const targetCenterId = existingDecision ? existingDecision.center_id : (rec.center_id ? String(rec.center_id) : null);
+            if (!checkCenter(targetCenterId)) throw new Error('تجاوز نطاق المركز');
+            if (existingDecision) {
+              runSql(currentDb, 'UPDATE decisions SET deleted = 1, updated_at = ?, version = version + 1 WHERE id = ?', [now, recId]);
+            }
+            appendAuditLog(currentDb, {
+              userId: actor.id,
+              userName: actor.full_name,
+              centerId: targetCenterId || actor.center_id,
+              action: 'حذف قرار إداري',
+              entityType: 'decision',
+              entityId: recId,
+              afterValue: existingDecision?.title || String(rec.title || ''),
+              deviceId: device_id,
+            });
+          } else {
+            const effectiveCenterId = rec.center_id ? String(rec.center_id) : null;
+            if (!checkCenter(effectiveCenterId)) throw new Error('تجاوز نطاق المركز');
+            runSql(
+              currentDb,
+              `INSERT INTO decisions (id, center_id, decision_number, title, content, issuing_authority, target_audience, date, execution_status, version, created_at, updated_at, deleted)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0)
+               ON CONFLICT(id) DO UPDATE SET title=excluded.title, content=excluded.content, execution_status=excluded.execution_status, version=decisions.version+1, updated_at=excluded.updated_at, deleted=0`,
+              [
+                recId,
+                effectiveCenterId,
+                String(rec.decision_number || ''),
+                String(rec.title || ''),
+                String(rec.content || ''),
+                String(rec.issuing_authority || ''),
+                String(rec.target_audience || ''),
+                String(rec.date || now.slice(0, 10)),
+                String(rec.execution_status || 'قيد التنفيذ'),
+                String(rec.created_at || now),
+                now,
+              ]
+            );
+          }
           appliedIds.push(m.id);
         } else if (m.table === 'supervisory_visits') {
           if (!checkPerm('manage_admin_affairs')) throw new Error('غير مصرح بالزيارات الإشرافية');
-          runSql(
-            currentDb,
-            `INSERT INTO supervisory_visits (id, center_id, supervisor_name, circle_id, teacher_id, date, objectives, strengths, improvements, pedagogical_notes, recommendations, follow_up_actions, version, created_at, updated_at, deleted)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0)
-             ON CONFLICT(id) DO UPDATE SET objectives=excluded.objectives, strengths=excluded.strengths, improvements=excluded.improvements, pedagogical_notes=excluded.pedagogical_notes, recommendations=excluded.recommendations, follow_up_actions=excluded.follow_up_actions, version=supervisory_visits.version+1, updated_at=excluded.updated_at, deleted=0`,
-            [
-              recId,
-              String(rec.center_id || actor.center_id || 'ctr-ajami'),
-              String(rec.supervisor_name || actor.full_name),
-              String(rec.circle_id || ''),
-              String(rec.teacher_id || ''),
-              String(rec.date || now.slice(0, 10)),
-              String(rec.objectives || ''),
-              String(rec.strengths || ''),
-              String(rec.improvements || ''),
-              String(rec.pedagogical_notes || ''),
-              String(rec.recommendations || ''),
-              String(rec.follow_up_actions || ''),
-              String(rec.created_at || now),
-              now,
-            ]
-          );
+          if (m.op === 'delete') {
+            const existingVisit = queryOne<{ id: string; center_id: string; supervisor_name: string }>(
+              currentDb,
+              'SELECT id, center_id, supervisor_name FROM supervisory_visits WHERE id = ? AND deleted = 0',
+              [recId]
+            );
+            const targetCenterId = existingVisit?.center_id || String(rec.center_id || actor.center_id || '');
+            if (!checkCenter(targetCenterId)) throw new Error('تجاوز نطاق المركز');
+            if (existingVisit) {
+              runSql(currentDb, 'UPDATE supervisory_visits SET deleted = 1, updated_at = ?, version = version + 1 WHERE id = ?', [now, recId]);
+            }
+            appendAuditLog(currentDb, {
+              userId: actor.id,
+              userName: actor.full_name,
+              centerId: targetCenterId || actor.center_id,
+              action: 'حذف زيارة إشرافية',
+              entityType: 'supervisory_visit',
+              entityId: recId,
+              afterValue: existingVisit?.supervisor_name || String(rec.supervisor_name || ''),
+              deviceId: device_id,
+            });
+          } else {
+            const effectiveCenterId = String(rec.center_id || actor.center_id || 'ctr-ajami');
+            if (!checkCenter(effectiveCenterId)) throw new Error('تجاوز نطاق المركز');
+            runSql(
+              currentDb,
+              `INSERT INTO supervisory_visits (id, center_id, supervisor_name, circle_id, teacher_id, date, objectives, strengths, improvements, pedagogical_notes, recommendations, follow_up_actions, version, created_at, updated_at, deleted)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0)
+               ON CONFLICT(id) DO UPDATE SET objectives=excluded.objectives, strengths=excluded.strengths, improvements=excluded.improvements, pedagogical_notes=excluded.pedagogical_notes, recommendations=excluded.recommendations, follow_up_actions=excluded.follow_up_actions, version=supervisory_visits.version+1, updated_at=excluded.updated_at, deleted=0`,
+              [
+                recId,
+                effectiveCenterId,
+                String(rec.supervisor_name || actor.full_name),
+                String(rec.circle_id || ''),
+                String(rec.teacher_id || ''),
+                String(rec.date || now.slice(0, 10)),
+                String(rec.objectives || ''),
+                String(rec.strengths || ''),
+                String(rec.improvements || ''),
+                String(rec.pedagogical_notes || ''),
+                String(rec.recommendations || ''),
+                String(rec.follow_up_actions || ''),
+                String(rec.created_at || now),
+                now,
+              ]
+            );
+          }
           appliedIds.push(m.id);
         } else if (m.table === 'admin_plans') {
           if (!checkPerm('manage_admin_affairs')) throw new Error('غير مصرح بالخطط الإدارية');
-          runSql(
-            currentDb,
-            `INSERT INTO admin_plans (id, center_id, title, period, objectives, kpis, responsibilities, activities, completion_percent, version, created_at, updated_at, deleted)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0)
-             ON CONFLICT(id) DO UPDATE SET title=excluded.title, period=excluded.period, objectives=excluded.objectives, kpis=excluded.kpis, responsibilities=excluded.responsibilities, activities=excluded.activities, completion_percent=excluded.completion_percent, version=admin_plans.version+1, updated_at=excluded.updated_at, deleted=0`,
-            [
-              recId,
-              String(rec.center_id || actor.center_id || 'ctr-ajami'),
-              String(rec.title || ''),
-              String(rec.period || 'شهرية'),
-              String(rec.objectives || ''),
-              String(rec.kpis || ''),
-              String(rec.responsibilities || ''),
-              String(rec.activities || ''),
-              Number(rec.completion_percent || 0),
-              String(rec.created_at || now),
-              now,
-            ]
-          );
+          if (m.op === 'delete') {
+            const existingPlan = queryOne<{ id: string; center_id: string; title: string }>(
+              currentDb,
+              'SELECT id, center_id, title FROM admin_plans WHERE id = ? AND deleted = 0',
+              [recId]
+            );
+            const targetCenterId = existingPlan?.center_id || String(rec.center_id || actor.center_id || '');
+            if (!checkCenter(targetCenterId)) throw new Error('تجاوز نطاق المركز');
+            if (existingPlan) {
+              runSql(currentDb, 'UPDATE admin_plans SET deleted = 1, updated_at = ?, version = version + 1 WHERE id = ?', [now, recId]);
+            }
+            appendAuditLog(currentDb, {
+              userId: actor.id,
+              userName: actor.full_name,
+              centerId: targetCenterId || actor.center_id,
+              action: 'حذف خطة إدارية',
+              entityType: 'admin_plan',
+              entityId: recId,
+              afterValue: existingPlan?.title || String(rec.title || ''),
+              deviceId: device_id,
+            });
+          } else {
+            const effectiveCenterId = String(rec.center_id || actor.center_id || 'ctr-ajami');
+            if (!checkCenter(effectiveCenterId)) throw new Error('تجاوز نطاق المركز');
+            runSql(
+              currentDb,
+              `INSERT INTO admin_plans (id, center_id, title, period, objectives, kpis, responsibilities, activities, completion_percent, version, created_at, updated_at, deleted)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0)
+               ON CONFLICT(id) DO UPDATE SET title=excluded.title, period=excluded.period, objectives=excluded.objectives, kpis=excluded.kpis, responsibilities=excluded.responsibilities, activities=excluded.activities, completion_percent=excluded.completion_percent, version=admin_plans.version+1, updated_at=excluded.updated_at, deleted=0`,
+              [
+                recId,
+                effectiveCenterId,
+                String(rec.title || ''),
+                String(rec.period || 'شهرية'),
+                String(rec.objectives || ''),
+                String(rec.kpis || ''),
+                String(rec.responsibilities || ''),
+                String(rec.activities || ''),
+                Number(rec.completion_percent || 0),
+                String(rec.created_at || now),
+                now,
+              ]
+            );
+          }
           appliedIds.push(m.id);
         } else if (m.table === 'courses') {
           if (!checkPerm('manage_courses')) throw new Error('غير مصرح بإدارة الدورات');
-          runSql(
-            currentDb,
-            `INSERT INTO courses (id, center_id, name, category, trainer_name, target_audience, hours, start_date, end_date, location, description, status, participants, version, created_at, updated_at, deleted)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0)
-             ON CONFLICT(id) DO UPDATE SET name=excluded.name, category=excluded.category, trainer_name=excluded.trainer_name, target_audience=excluded.target_audience, hours=excluded.hours, start_date=excluded.start_date, end_date=excluded.end_date, location=excluded.location, description=excluded.description, status=excluded.status, participants=excluded.participants, version=courses.version+1, updated_at=excluded.updated_at, deleted=0`,
-            [
-              recId,
-              String(rec.center_id || actor.center_id || 'ctr-ajami'),
-              String(rec.name || ''),
-              String(rec.category || ''),
-              String(rec.trainer_name || ''),
-              String(rec.target_audience || ''),
-              Number(rec.hours || 10),
-              String(rec.start_date || ''),
-              String(rec.end_date || ''),
-              String(rec.location || ''),
-              String(rec.description || ''),
-              String(rec.status || 'جارية'),
-              JSON.stringify(rec.participants || []),
-              String(rec.created_at || now),
-              now,
-            ]
-          );
+          if (m.op === 'delete') {
+            const existingCourse = queryOne<{ id: string; center_id: string; name: string }>(
+              currentDb,
+              'SELECT id, center_id, name FROM courses WHERE id = ? AND deleted = 0',
+              [recId]
+            );
+            const targetCenterId = existingCourse?.center_id || String(rec.center_id || actor.center_id || '');
+            if (!checkCenter(targetCenterId)) throw new Error('تجاوز نطاق المركز');
+            if (existingCourse) {
+              runSql(currentDb, 'UPDATE courses SET deleted = 1, updated_at = ?, version = version + 1 WHERE id = ?', [now, recId]);
+            }
+            appendAuditLog(currentDb, {
+              userId: actor.id,
+              userName: actor.full_name,
+              centerId: targetCenterId || actor.center_id,
+              action: 'حذف دورة تدريبية',
+              entityType: 'course',
+              entityId: recId,
+              afterValue: existingCourse?.name || String(rec.name || ''),
+              deviceId: device_id,
+            });
+          } else {
+            const effectiveCenterId = String(rec.center_id || actor.center_id || 'ctr-ajami');
+            if (!checkCenter(effectiveCenterId)) throw new Error('تجاوز نطاق المركز');
+            runSql(
+              currentDb,
+              `INSERT INTO courses (id, center_id, name, category, trainer_name, target_audience, hours, start_date, end_date, location, description, status, participants, version, created_at, updated_at, deleted)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0)
+               ON CONFLICT(id) DO UPDATE SET name=excluded.name, category=excluded.category, trainer_name=excluded.trainer_name, target_audience=excluded.target_audience, hours=excluded.hours, start_date=excluded.start_date, end_date=excluded.end_date, location=excluded.location, description=excluded.description, status=excluded.status, participants=excluded.participants, version=courses.version+1, updated_at=excluded.updated_at, deleted=0`,
+              [
+                recId,
+                effectiveCenterId,
+                String(rec.name || ''),
+                String(rec.category || ''),
+                String(rec.trainer_name || ''),
+                String(rec.target_audience || ''),
+                Number(rec.hours || 10),
+                String(rec.start_date || ''),
+                String(rec.end_date || ''),
+                String(rec.location || ''),
+                String(rec.description || ''),
+                String(rec.status || 'جارية'),
+                JSON.stringify(rec.participants || []),
+                String(rec.created_at || now),
+                now,
+              ]
+            );
+          }
           appliedIds.push(m.id);
         } else if (m.table === 'activities') {
           if (!checkPerm('manage_activities')) throw new Error('غير مصرح بإدارة الأنشطة');
-          runSql(
-            currentDb,
-            `INSERT INTO activities (id, center_id, name, type, date, target_audience, participants_count, supervising_team, follow_up_owner, objectives, summary, pedagogical_notes, outcomes, recommendations, version, created_at, updated_at, deleted)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0)
-             ON CONFLICT(id) DO UPDATE SET name=excluded.name, type=excluded.type, date=excluded.date, target_audience=excluded.target_audience, participants_count=excluded.participants_count, supervising_team=excluded.supervising_team, follow_up_owner=excluded.follow_up_owner, objectives=excluded.objectives, summary=excluded.summary, pedagogical_notes=excluded.pedagogical_notes, outcomes=excluded.outcomes, recommendations=excluded.recommendations, version=activities.version+1, updated_at=excluded.updated_at, deleted=0`,
-            [
-              recId,
-              String(rec.center_id || actor.center_id || 'ctr-ajami'),
-              String(rec.name || ''),
-              String(rec.type || ''),
-              String(rec.date || ''),
-              String(rec.target_audience || ''),
-              Number(rec.participants_count || 0),
-              String(rec.supervising_team || ''),
-              String(rec.follow_up_owner || ''),
-              String(rec.objectives || ''),
-              String(rec.summary || ''),
-              String(rec.pedagogical_notes || ''),
-              String(rec.outcomes || ''),
-              String(rec.recommendations || ''),
-              String(rec.created_at || now),
-              now,
-            ]
-          );
+          if (m.op === 'delete') {
+            const existingActivity = queryOne<{ id: string; center_id: string; name: string }>(
+              currentDb,
+              'SELECT id, center_id, name FROM activities WHERE id = ? AND deleted = 0',
+              [recId]
+            );
+            const targetCenterId = existingActivity?.center_id || String(rec.center_id || actor.center_id || '');
+            if (!checkCenter(targetCenterId)) throw new Error('تجاوز نطاق المركز');
+            if (existingActivity) {
+              runSql(currentDb, 'UPDATE activities SET deleted = 1, updated_at = ?, version = version + 1 WHERE id = ?', [now, recId]);
+            }
+            appendAuditLog(currentDb, {
+              userId: actor.id,
+              userName: actor.full_name,
+              centerId: targetCenterId || actor.center_id,
+              action: 'حذف نشاط أو فعالية',
+              entityType: 'activity',
+              entityId: recId,
+              afterValue: existingActivity?.name || String(rec.name || ''),
+              deviceId: device_id,
+            });
+          } else {
+            const effectiveCenterId = String(rec.center_id || actor.center_id || 'ctr-ajami');
+            if (!checkCenter(effectiveCenterId)) throw new Error('تجاوز نطاق المركز');
+            runSql(
+              currentDb,
+              `INSERT INTO activities (id, center_id, name, type, date, target_audience, participants_count, supervising_team, follow_up_owner, objectives, summary, pedagogical_notes, outcomes, recommendations, version, created_at, updated_at, deleted)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0)
+               ON CONFLICT(id) DO UPDATE SET name=excluded.name, type=excluded.type, date=excluded.date, target_audience=excluded.target_audience, participants_count=excluded.participants_count, supervising_team=excluded.supervising_team, follow_up_owner=excluded.follow_up_owner, objectives=excluded.objectives, summary=excluded.summary, pedagogical_notes=excluded.pedagogical_notes, outcomes=excluded.outcomes, recommendations=excluded.recommendations, version=activities.version+1, updated_at=excluded.updated_at, deleted=0`,
+              [
+                recId,
+                effectiveCenterId,
+                String(rec.name || ''),
+                String(rec.type || ''),
+                String(rec.date || ''),
+                String(rec.target_audience || ''),
+                Number(rec.participants_count || 0),
+                String(rec.supervising_team || ''),
+                String(rec.follow_up_owner || ''),
+                String(rec.objectives || ''),
+                String(rec.summary || ''),
+                String(rec.pedagogical_notes || ''),
+                String(rec.outcomes || ''),
+                String(rec.recommendations || ''),
+                String(rec.created_at || now),
+                now,
+              ]
+            );
+          }
           appliedIds.push(m.id);
         } else if (m.table === 'notifications') {
-          if (m.op === 'upsert' && rec.mark_read_only) {
+          if (m.op === 'delete') {
+            if (!checkPerm('send_notifications')) throw new Error('غير مصرح بحذف التعاميم');
+            const existingNtf = queryOne<{ id: string; center_id: string | null; title: string }>(
+              currentDb,
+              'SELECT id, center_id, title FROM notifications WHERE id = ? AND deleted = 0',
+              [recId]
+            );
+            const targetCenterId = existingNtf ? existingNtf.center_id : (rec.center_id ? String(rec.center_id) : null);
+            if (!checkCenter(targetCenterId)) throw new Error('تجاوز نطاق المركز');
+            if (existingNtf) {
+              runSql(currentDb, 'UPDATE notifications SET deleted = 1, updated_at = ?, version = version + 1 WHERE id = ?', [now, recId]);
+            }
+            appendAuditLog(currentDb, {
+              userId: actor.id,
+              userName: actor.full_name,
+              centerId: targetCenterId || actor.center_id,
+              action: 'حذف تعميم أو إشعار',
+              entityType: 'notification',
+              entityId: recId,
+              afterValue: existingNtf?.title || String(rec.title || ''),
+              deviceId: device_id,
+            });
+            appliedIds.push(m.id);
+          } else if (m.op === 'upsert' && rec.mark_read_only) {
             const existing = queryOne<{ read_by: string }>(currentDb, 'SELECT read_by FROM notifications WHERE id = ?', [recId]);
             const readBy = parseJsonSafe<string[]>(existing?.read_by, []);
             if (!readBy.includes(actor.id)) readBy.push(actor.id);
@@ -1401,11 +2189,20 @@ async function startServer() {
         } else if (m.table === 'center_settings') {
           if (!checkPerm('manage_settings')) throw new Error('غير مصرح بتعديل الإعدادات');
           if (!checkCenter(rec.center_id)) throw new Error('تجاوز نطاق المركز');
+          const logoDataUrl = typeof rec.logo_data_url === 'string' ? rec.logo_data_url : '';
+          const signatureDataUrl = typeof rec.signature_data_url === 'string' ? rec.signature_data_url : '';
+          if (logoDataUrl.length > 2_500_000 || signatureDataUrl.length > 1_500_000) {
+            throw new Error('حجم صورة الشعار أو التوقيع كبير جدًا، يرجى اختيار صورة أصغر');
+          }
+          const templatesStr = JSON.stringify(Array.isArray(rec.certificate_templates) ? rec.certificate_templates : []);
+          const safeLogoPos =
+            rec.logo_position === 'top-right' || rec.logo_position === 'top-left' ? rec.logo_position : 'top-center';
+          const safeLogoSize = Math.min(500, Math.max(100, Number(rec.logo_size || 160)));
           runSql(
             currentDb,
-            `INSERT INTO center_settings (center_id, work_days, default_start_time, default_end_time, absence_alert_threshold, passing_score, grading_scale, default_certificate_template, report_header, hijri_offset)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(center_id) DO UPDATE SET work_days=excluded.work_days, default_start_time=excluded.default_start_time, default_end_time=excluded.default_end_time, absence_alert_threshold=excluded.absence_alert_threshold, passing_score=excluded.passing_score, grading_scale=excluded.grading_scale, default_certificate_template=excluded.default_certificate_template, report_header=excluded.report_header, hijri_offset=excluded.hijri_offset`,
+            `INSERT INTO center_settings (center_id, work_days, default_start_time, default_end_time, absence_alert_threshold, passing_score, grading_scale, default_certificate_template, report_header, hijri_offset, center_display_name, director_name, logo_data_url, logo_deleted, logo_position, logo_size, stamp_label, signature_data_url, certificate_templates)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(center_id) DO UPDATE SET work_days=excluded.work_days, default_start_time=excluded.default_start_time, default_end_time=excluded.default_end_time, absence_alert_threshold=excluded.absence_alert_threshold, passing_score=excluded.passing_score, grading_scale=excluded.grading_scale, default_certificate_template=excluded.default_certificate_template, report_header=excluded.report_header, hijri_offset=excluded.hijri_offset, center_display_name=excluded.center_display_name, director_name=excluded.director_name, logo_data_url=excluded.logo_data_url, logo_deleted=excluded.logo_deleted, logo_position=excluded.logo_position, logo_size=excluded.logo_size, stamp_label=excluded.stamp_label, signature_data_url=excluded.signature_data_url, certificate_templates=excluded.certificate_templates`,
             [
               String(rec.center_id || actor.center_id || ''),
               JSON.stringify(rec.work_days || []),
@@ -1417,9 +2214,35 @@ async function startServer() {
               String(rec.default_certificate_template || 'emerald_royal'),
               String(rec.report_header || ''),
               Number(rec.hijri_offset || 0),
+              String(rec.center_display_name || ''),
+              String(rec.director_name || ''),
+              logoDataUrl,
+              Number(rec.logo_deleted ? 1 : 0),
+              safeLogoPos,
+              safeLogoSize,
+              String(rec.stamp_label || 'ختم مركز العجمي القديم'),
+              signatureDataUrl,
+              templatesStr,
             ]
           );
+          appendAuditLog(currentDb, {
+            userId: actor.id,
+            userName: actor.full_name,
+            centerId: String(rec.center_id || actor.center_id),
+            action: 'تحديث إعدادات المركز والشعار والقوالب',
+            entityType: 'center_settings',
+            entityId: String(rec.center_id || actor.center_id || ''),
+            afterValue: logoDataUrl ? 'شعار مخصص محفوظ' : rec.logo_deleted ? 'تم حذف الشعار' : 'إعدادات المركز',
+            deviceId: device_id,
+          });
           appliedIds.push(m.id);
+        }
+        if (m.id && appliedIds[appliedIds.length - 1] === m.id) {
+          runSql(
+            currentDb,
+            'INSERT OR IGNORE INTO sync_applied_mutations (mutation_id, user_id, table_name, record_id, applied_at) VALUES (?, ?, ?, ?, ?)',
+            [m.id, actor.id, m.table, recId, now]
+          );
         }
       } catch (err) {
         conflicts.push({
@@ -1522,7 +2345,7 @@ async function startServer() {
   // Vite or static production build
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -1543,8 +2366,29 @@ async function startServer() {
     }
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`ITQAN server listening on http://0.0.0.0:${PORT}`);
+  });
+
+  const flushAndExit = (signal: string) => {
+    try {
+      persistDbNow();
+    } catch (err) {
+      console.error(`[ITQAN DB] Flush failed during ${signal}:`, err);
+    }
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 500).unref();
+  };
+
+  process.on('SIGINT', () => flushAndExit('SIGINT'));
+  process.on('SIGTERM', () => flushAndExit('SIGTERM'));
+  process.on('SIGHUP', () => flushAndExit('SIGHUP'));
+  process.on('beforeExit', () => {
+    try {
+      persistDbNow();
+    } catch {
+      // ignore flush failure on exit
+    }
   });
 }
 

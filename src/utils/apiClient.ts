@@ -1,14 +1,16 @@
 export class ApiClientError extends Error {
   status: number;
+  code?: string;
   isNetworkOrGatewayError: boolean;
 
   constructor(
     message: string,
-    options: { status?: number; isNetworkOrGatewayError?: boolean } = {}
+    options: { status?: number; code?: string; isNetworkOrGatewayError?: boolean } = {}
   ) {
     super(message);
     this.name = 'ApiClientError';
     this.status = options.status ?? 0;
+    this.code = options.code;
     this.isNetworkOrGatewayError = Boolean(options.isNetworkOrGatewayError);
   }
 }
@@ -73,6 +75,7 @@ export async function apiFetchJson<T = Record<string, unknown>>(
     const isGateway = res.status >= 502 && res.status <= 504;
     throw new ApiClientError(errMsg, {
       status: res.status,
+      code: typeof parsed.code === 'string' ? parsed.code : undefined,
       isNetworkOrGatewayError: isGateway,
     });
   }

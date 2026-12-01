@@ -2,12 +2,37 @@ import crypto from 'crypto';
 import type { NextFunction, Request, Response } from 'express';
 import type { Database } from 'sql.js';
 import type { PermissionKey, UserRole } from '../src/types/itqan.ts';
-import { queryAll, queryOne, runSql } from './db.ts';
+import { getOrCreateSystemMeta, queryAll, queryOne, runSql } from './db.ts';
 
-const EPHEMERAL_SESSION_SECRET = crypto.randomBytes(32).toString('hex');
+let persistedSessionSecret: string | null = null;
+
+export function initSessionSecret(db: Database): string {
+  const envSecret = (process.env.SESSION_SECRET || '').trim();
+  if (envSecret.length >= 16) {
+    persistedSessionSecret = envSecret;
+    return persistedSessionSecret;
+  }
+  if (envSecret.length > 0 && envSecret.length < 16) {
+    console.warn('[ITQAN Auth] SESSION_SECRET env var is shorter than 16 chars; falling back to 256-bit persisted secret.');
+  }
+  persistedSessionSecret = getOrCreateSystemMeta(db, 'session_secret', () =>
+    crypto.randomBytes(32).toString('hex')
+  );
+  return persistedSessionSecret;
+}
+
+export function getSessionSecretSource(): 'env' | 'db_meta' {
+  const envSecret = (process.env.SESSION_SECRET || '').trim();
+  return envSecret.length >= 16 ? 'env' : 'db_meta';
+}
 
 function getSessionSecret(): string {
-  return process.env.SESSION_SECRET || EPHEMERAL_SESSION_SECRET;
+  const envSecret = (process.env.SESSION_SECRET || '').trim();
+  if (envSecret.length >= 16) return envSecret;
+  if (!persistedSessionSecret) {
+    persistedSessionSecret = crypto.randomBytes(32).toString('hex');
+  }
+  return persistedSessionSecret;
 }
 
 export function hashPassword(password: string): string {
@@ -134,7 +159,7 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<UserRole, PermissionKey[]> = {
     'view_audit_logs',
     'manage_settings',
   ],
-  teacher: ['manage_attendance', 'manage_recitations', 'manage_plans', 'export_reports'],
+  teacher: ['manage_students', 'manage_attendance', 'manage_recitations', 'manage_plans', 'export_reports'],
   student: [],
 };
 
@@ -174,19 +199,35 @@ export function createAuthMiddleware(getDbFn: () => Promise<Database>) {
     try {
       const authHeader = req.headers.authorization;
       if (!authHeader || !authHeader.startsWith('Bearer ')) {
-        res.status(401).json({ error: 'مطلوب تسجيل الدخول للوصول إلى هذا المورد' });
+        res.status(401).json({
+          error: 'مطلوب تسجيل الدخول للوصول إلى هذا المورد',
+          code: 'SESSION_REQUIRED',
+        });
         return;
       }
       const token = authHeader.slice(7).trim();
       const payload = verifyToken(token);
       if (!payload) {
-        res.status(401).json({ error: 'انتهت صلاحية الجلسة أو رمز المصادقة غير صالح' });
+        res.status(401).json({
+          error: 'انتهت صلاحية الجلسة أو رمز المصادقة غير صالح — يرجى تسجيل الدخول مجددًا',
+          code: 'SESSION_EXPIRED',
+        });
         return;
       }
       const db = await getDbFn();
       const user = loadUserWithPermissions(db, payload.userId);
-      if (!user || user.status !== 'نشط') {
-        res.status(403).json({ error: 'الحساب موقوف أو غير نشط' });
+      if (!user) {
+        res.status(401).json({
+          error: 'تعذر العثور على الحساب أو انتهت الجلسة',
+          code: 'ACCOUNT_NOT_FOUND',
+        });
+        return;
+      }
+      if (user.status !== 'نشط') {
+        res.status(403).json({
+          error: 'هذا الحساب موقوف يدويًا من قِبل الإدارة — تواصل مع مسؤول النظام لإعادة التفعيل',
+          code: 'ACCOUNT_DEACTIVATED',
+        });
         return;
       }
       req.authUser = user;

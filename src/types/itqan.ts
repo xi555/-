@@ -169,6 +169,7 @@ export interface Recitation extends BaseRecord {
   mem_score: number;
   tajweed_score: number;
   rating: RecitationRating;
+  pages_count?: number;
   notes: string;
   next_homework: string;
 }
@@ -235,17 +236,52 @@ export interface ExamResult extends BaseRecord {
 }
 
 export type CertificateType =
-  | 'شهادة نجاح'
+  | 'شهادة حفظ القرآن الكريم'
+  | 'شهادة إتمام دورة'
+  | 'شهادة مشاركة'
+  | 'شهادة تفوق وتميز'
   | 'شهادة تقدير'
+  | 'شهادة اجتياز مسابقة'
+  | 'شهادة نجاح'
   | 'شهادة تميز'
   | 'شهادة إتمام حفظ'
-  | 'شهادة مشاركة'
   | 'شهادة إتقان الفاتحة'
   | 'شهادة القراءات'
   | 'شهادة تأهيل المحفظين'
   | 'شهادة شكر وتقدير';
 
 export type CertificateTemplateId = 'emerald_royal' | 'classic_gold' | 'minimal_modern' | 'executive_dark' | 'heritage_geometric';
+
+export type CertificateLogoPosition = 'top-center' | 'top-right' | 'top-left';
+
+export type CertificateFontFamily = 'Amiri' | 'Cairo';
+
+export interface CertificateStyleConfig {
+  primary_color: string;
+  accent_color: string;
+  bg_color: string;
+  text_color: string;
+  font_family: CertificateFontFamily;
+  logo_data_url?: string;
+  logo_deleted?: number;
+  logo_position: CertificateLogoPosition;
+  logo_size: number;
+  stamp_label: string;
+  signature_data_url?: string;
+}
+
+export interface SavedCertificateTemplate {
+  id: string;
+  name: string;
+  type: CertificateType;
+  template_id: CertificateTemplateId;
+  title: string;
+  body_text: string;
+  course_or_competition?: string;
+  include_stamp: boolean;
+  style_config: Partial<CertificateStyleConfig>;
+  updated_at: string;
+}
 
 export interface Certificate extends BaseRecord {
   center_id: string;
@@ -259,6 +295,7 @@ export interface Certificate extends BaseRecord {
   title: string;
   body_text: string;
   reason: string;
+  course_or_competition?: string;
   score?: string;
   grade?: string;
   issue_date: string;
@@ -266,6 +303,7 @@ export interface Certificate extends BaseRecord {
   examiner_name: string;
   director_name: string;
   include_stamp: number;
+  style_config?: Partial<CertificateStyleConfig>;
 }
 
 export interface AdminTask extends BaseRecord {
@@ -397,6 +435,15 @@ export interface CenterSettings {
   default_certificate_template: CertificateTemplateId;
   report_header: string;
   hijri_offset: number;
+  center_display_name?: string;
+  director_name?: string;
+  logo_data_url?: string;
+  logo_deleted?: number;
+  logo_position?: CertificateLogoPosition;
+  logo_size?: number;
+  stamp_label?: string;
+  signature_data_url?: string;
+  certificate_templates?: SavedCertificateTemplate[];
 }
 
 export interface SystemStateBundle {
@@ -422,5 +469,14 @@ export interface SystemStateBundle {
   notifications: NotificationItem[];
   audit_logs: AuditLog[];
   settings: CenterSettings[];
+  current_user?: UserAccount;
   server_time: string;
+  db_instance_id?: string;
+  system_diagnostics?: {
+    storage_mode: 'custom_persistent_dir' | 'local_app_directory';
+    is_custom_data_dir: boolean;
+    session_secret_source: 'env' | 'db_meta';
+    db_size_bytes: number;
+    last_saved_at: string | null;
+  };
 }

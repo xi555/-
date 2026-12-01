@@ -1,8 +1,8 @@
 import React, { useMemo, useState } from 'react';
-import { GraduationCap, Plus, Printer, Sparkles } from 'lucide-react';
+import { GraduationCap, Plus, Printer, Sparkles, Trash2 } from 'lucide-react';
 import { useItqan } from '../../context/ItqanContext.tsx';
 import { exportArabicTableToPdf } from '../../utils/exportTools.ts';
-import { EmptyState, Modal, PageHeader } from '../ui/CommonUI.tsx';
+import { ConfirmDeleteModal, EmptyState, Modal, PageHeader } from '../ui/CommonUI.tsx';
 
 const COURSE_CATEGORIES = [
   'دورة إتقان الفاتحة',
@@ -34,6 +34,8 @@ export const CoursesModule: React.FC = () => {
     if (!bundle) return [];
     return bundle.courses.filter((c) => selectedCenterFilter === 'all' || c.center_id === selectedCenterFilter);
   }, [bundle, selectedCenterFilter]);
+  const [confirmDeleteCourse, setConfirmDeleteCourse] = useState<(typeof courses)[number] | null>(null);
+  const [deletingCourse, setDeletingCourse] = useState(false);
 
   if (!bundle) return null;
 
@@ -75,16 +77,29 @@ export const CoursesModule: React.FC = () => {
             const ctr = bundle.centers.find((x) => x.id === c.center_id);
             return (
               <div key={c.id} className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-3">
-                <div className="flex items-start justify-between">
+                <div className="flex items-start justify-between gap-2">
                   <div>
                     <p className="text-xs text-slate-500">
                       {c.category} · {ctr?.name} · {c.status}
                     </p>
                     <h3 className="text-base font-bold text-slate-900 dark:text-white mt-1">{c.name}</h3>
                   </div>
-                  <span className="font-mono-num text-xs font-bold text-[#064E3B] dark:text-emerald-400">
-                    {c.hours} ساعة
-                  </span>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <span className="font-mono-num text-xs font-bold text-[#064E3B] dark:text-emerald-400">
+                      {c.hours} ساعة
+                    </span>
+                    {canManage && (
+                      <button
+                        type="button"
+                        data-testid={`delete-course-${c.id}`}
+                        onClick={() => setConfirmDeleteCourse(c)}
+                        className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30"
+                        title="حذف الدورة"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
                 </div>
                 <p className="text-xs text-slate-600 dark:text-slate-300">{c.description}</p>
                 <p className="text-xs text-slate-500">
@@ -190,6 +205,27 @@ export const CoursesModule: React.FC = () => {
           </button>
         </form>
       </Modal>
+
+      <ConfirmDeleteModal
+        open={!!confirmDeleteCourse}
+        onClose={() => setConfirmDeleteCourse(null)}
+        onConfirm={async () => {
+          if (!confirmDeleteCourse) return;
+          setDeletingCourse(true);
+          try {
+            await mutateRecord('courses', 'delete', confirmDeleteCourse);
+            notifyToast(`تم حذف الدورة «${confirmDeleteCourse.name}» بنجاح`, 'info');
+            setConfirmDeleteCourse(null);
+          } finally {
+            setDeletingCourse(false);
+          }
+        }}
+        title="تأكيد حذف الدورة"
+        itemName={confirmDeleteCourse?.name}
+        description="سيتم حذف الدورة التدريبية وسجل المشاركين فيها من المركز."
+        busy={deletingCourse}
+        confirmTestId="confirm-delete-course-btn"
+      />
     </div>
   );
 };
@@ -218,6 +254,8 @@ export const ActivitiesModule: React.FC = () => {
     if (!bundle) return [];
     return bundle.activities.filter((a) => selectedCenterFilter === 'all' || a.center_id === selectedCenterFilter);
   }, [bundle, selectedCenterFilter]);
+  const [confirmDeleteActivity, setConfirmDeleteActivity] = useState<(typeof activities)[number] | null>(null);
+  const [deletingActivity, setDeletingActivity] = useState(false);
 
   if (!bundle) return null;
 
@@ -266,28 +304,41 @@ export const ActivitiesModule: React.FC = () => {
                     </p>
                     <h3 className="text-base font-bold text-slate-900 dark:text-white mt-1">{a.name}</h3>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      exportArabicTableToPdf({
-                        title: `تقرير نشاط: ${a.name}`,
-                        subtitle: `${ctr?.name || ''} · ${a.date} · عدد المشاركين: ${a.participants_count}`,
-                        columns: ['البند', 'التفاصيل'],
-                        rows: [
-                          ['الأهداف', a.objectives],
-                          ['ملخص التنفيذ', a.summary],
-                          ['الملاحظات التربوية', a.pedagogical_notes],
-                          ['النتائج', a.outcomes],
-                          ['التوصيات', a.recommendations],
-                        ],
-                        fileName: `تقرير_نشاط_${a.name}`,
-                      })
-                    }
-                    className="inline-flex items-center gap-1 rounded-xl border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 font-semibold"
-                  >
-                    <Printer className="w-3.5 h-3.5" />
-                    <span>تقرير PDF</span>
-                  </button>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        exportArabicTableToPdf({
+                          title: `تقرير نشاط: ${a.name}`,
+                          subtitle: `${ctr?.name || ''} · ${a.date} · عدد المشاركين: ${a.participants_count}`,
+                          columns: ['البند', 'التفاصيل'],
+                          rows: [
+                            ['الأهداف', a.objectives],
+                            ['ملخص التنفيذ', a.summary],
+                            ['الملاحظات التربوية', a.pedagogical_notes],
+                            ['النتائج', a.outcomes],
+                            ['التوصيات', a.recommendations],
+                          ],
+                          fileName: `تقرير_نشاط_${a.name}`,
+                        })
+                      }
+                      className="inline-flex items-center gap-1 rounded-xl border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 font-semibold"
+                    >
+                      <Printer className="w-3.5 h-3.5" />
+                      <span>تقرير PDF</span>
+                    </button>
+                    {canManage && (
+                      <button
+                        type="button"
+                        data-testid={`delete-activity-${a.id}`}
+                        onClick={() => setConfirmDeleteActivity(a)}
+                        className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30"
+                        title="حذف النشاط"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
                 </div>
                 <p className="text-slate-600 dark:text-slate-300">{a.summary}</p>
                 <p><strong>الأهداف:</strong> {a.objectives}</p>
@@ -358,6 +409,27 @@ export const ActivitiesModule: React.FC = () => {
           </button>
         </form>
       </Modal>
+
+      <ConfirmDeleteModal
+        open={!!confirmDeleteActivity}
+        onClose={() => setConfirmDeleteActivity(null)}
+        onConfirm={async () => {
+          if (!confirmDeleteActivity) return;
+          setDeletingActivity(true);
+          try {
+            await mutateRecord('activities', 'delete', confirmDeleteActivity);
+            notifyToast(`تم حذف النشاط «${confirmDeleteActivity.name}» بنجاح`, 'info');
+            setConfirmDeleteActivity(null);
+          } finally {
+            setDeletingActivity(false);
+          }
+        }}
+        title="تأكيد حذف النشاط"
+        itemName={confirmDeleteActivity?.name}
+        description="سيتم حذف سجل النشاط وتفاصيله من المركز."
+        busy={deletingActivity}
+        confirmTestId="confirm-delete-activity-btn"
+      />
     </div>
   );
 };

@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -7,11 +8,75 @@ import type { Database } from 'sql.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
-const DATA_DIR = path.resolve(ROOT_DIR, 'data');
+const DATA_DIR = process.env.ITQAN_DATA_DIR
+  ? path.resolve(process.env.ITQAN_DATA_DIR)
+  : path.resolve(ROOT_DIR, 'data');
 const DB_PATH = path.join(DATA_DIR, 'itqan.sqlite');
+const DB_BAK_PATH = path.join(DATA_DIR, 'itqan.sqlite.bak');
 
 let dbInstance: Database | null = null;
 let saveTimer: NodeJS.Timeout | null = null;
+
+function tryLoadDatabaseFile(SQL: Awaited<ReturnType<typeof initSqlJs>>, filePath: string): Database | null {
+  if (!fs.existsSync(filePath)) return null;
+  try {
+    const stat = fs.statSync(filePath);
+    if (stat.size === 0) return null;
+    const fileBuffer = fs.readFileSync(filePath);
+    const candidate = new SQL.Database(fileBuffer);
+    // Sanity probe to verify SQLite header and tables are readable
+    candidate.exec('SELECT name FROM sqlite_master LIMIT 1');
+    return candidate;
+  } catch (err) {
+    console.warn(`[ITQAN DB] Failed to open ${filePath}, attempting recovery:`, err);
+    return null;
+  }
+}
+
+function writeFileAtomicFsync(filePath: string, data: Buffer): void {
+  const tmpPath = `${filePath}.tmp`;
+  const fd = fs.openSync(tmpPath, 'w');
+  try {
+    fs.writeSync(fd, data, 0, data.length, 0);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.renameSync(tmpPath, filePath);
+}
+
+export function getDbPersistenceInfo(): {
+  dataDir: string;
+  dbPath: string;
+  backupPath: string;
+  isCustomDataDir: boolean;
+  dbExists: boolean;
+  dbSizeBytes: number;
+  lastSavedAt: string | null;
+} {
+  let dbExists = false;
+  let dbSizeBytes = 0;
+  let lastSavedAt: string | null = null;
+  try {
+    if (fs.existsSync(DB_PATH)) {
+      const st = fs.statSync(DB_PATH);
+      dbExists = true;
+      dbSizeBytes = st.size;
+      lastSavedAt = st.mtime.toISOString();
+    }
+  } catch {
+    // ignore stat error
+  }
+  return {
+    dataDir: DATA_DIR,
+    dbPath: DB_PATH,
+    backupPath: DB_BAK_PATH,
+    isCustomDataDir: Boolean(process.env.ITQAN_DATA_DIR && process.env.ITQAN_DATA_DIR.trim().length > 0),
+    dbExists,
+    dbSizeBytes,
+    lastSavedAt,
+  };
+}
 
 export async function getDb(): Promise<Database> {
   if (dbInstance) return dbInstance;
@@ -28,10 +93,26 @@ export async function getDb(): Promise<Database> {
     locateFile: (file: string) => path.join(wasmDir, file),
   });
 
-  if (fs.existsSync(DB_PATH)) {
-    const fileBuffer = fs.readFileSync(DB_PATH);
-    dbInstance = new SQL.Database(fileBuffer);
+  const existingDbExists = fs.existsSync(DB_PATH) && fs.statSync(DB_PATH).size > 0;
+  const restored =
+    tryLoadDatabaseFile(SQL, DB_PATH) ||
+    tryLoadDatabaseFile(SQL, DB_BAK_PATH) ||
+    tryLoadDatabaseFile(SQL, `${DB_PATH}.tmp`);
+
+  if (restored) {
+    dbInstance = restored;
   } else {
+    if (existingDbExists) {
+      const corruptArchive = `${DB_PATH}.corrupt.${Date.now()}`;
+      try {
+        fs.copyFileSync(DB_PATH, corruptArchive);
+        console.error(
+          `[ITQAN DB CRITICAL] Existing SQLite file failed integrity check. Preserved copy at ${corruptArchive}`
+        );
+      } catch {
+        // ignore copy error
+      }
+    }
     dbInstance = new SQL.Database();
   }
 
@@ -42,20 +123,44 @@ export async function getDb(): Promise<Database> {
 
 export function persistDbNow(): void {
   if (!dbInstance) return;
+  if (saveTimer) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+  }
   if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
   }
-  const data = dbInstance.export();
-  const tmpPath = `${DB_PATH}.tmp`;
-  fs.writeFileSync(tmpPath, Buffer.from(data));
-  fs.renameSync(tmpPath, DB_PATH);
+  let data: Uint8Array;
+  try {
+    data = dbInstance.export();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.includes('busy or locked') || msg.includes('write transactions')) {
+      schedulePersistDb();
+      return;
+    }
+    throw err;
+  }
+  const buf = Buffer.from(data);
+  writeFileAtomicFsync(DB_PATH, buf);
+  // Maintain an atomic fsynced rolling backup copy to protect against abrupt crashes
+  writeFileAtomicFsync(DB_BAK_PATH, buf);
 }
 
 export function schedulePersistDb(): void {
   if (saveTimer) clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
     persistDbNow();
-  }, 150);
+  }, 80);
+}
+
+export function getOrCreateSystemMeta(db: Database, key: string, factory: () => string): string {
+  const existing = queryOne<{ value: string }>(db, 'SELECT value FROM system_meta WHERE key = ?', [key]);
+  if (existing?.value) return existing.value;
+  const value = factory();
+  runSql(db, 'INSERT OR REPLACE INTO system_meta (key, value) VALUES (?, ?)', [key, value]);
+  persistDbNow();
+  return value;
 }
 
 export function queryAll<T = Record<string, unknown>>(db: Database, sql: string, params: unknown[] = []): T[] {
@@ -452,6 +557,8 @@ function initSchema(db: Database): void {
       examiner_name TEXT NOT NULL DEFAULT '',
       director_name TEXT NOT NULL DEFAULT '',
       include_stamp INTEGER NOT NULL DEFAULT 1,
+      course_or_competition TEXT NOT NULL DEFAULT '',
+      style_config TEXT NOT NULL DEFAULT '{}',
       version INTEGER NOT NULL DEFAULT 1,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
@@ -631,7 +738,55 @@ function initSchema(db: Database): void {
       grading_scale TEXT NOT NULL DEFAULT '[]',
       default_certificate_template TEXT NOT NULL DEFAULT 'emerald_royal',
       report_header TEXT NOT NULL DEFAULT 'إتقان — إدارة مراكز تحفيظ القرآن الكريم',
-      hijri_offset INTEGER NOT NULL DEFAULT 0
+      hijri_offset INTEGER NOT NULL DEFAULT 0,
+      center_display_name TEXT NOT NULL DEFAULT '',
+      director_name TEXT NOT NULL DEFAULT '',
+      logo_data_url TEXT NOT NULL DEFAULT '',
+      logo_deleted INTEGER NOT NULL DEFAULT 0,
+      logo_position TEXT NOT NULL DEFAULT 'top-center',
+      logo_size INTEGER NOT NULL DEFAULT 160,
+      stamp_label TEXT NOT NULL DEFAULT 'ختم مركز العجمي القديم',
+      signature_data_url TEXT NOT NULL DEFAULT '',
+      certificate_templates TEXT NOT NULL DEFAULT '[]'
     );
+
+    CREATE TABLE IF NOT EXISTS sync_applied_mutations (
+      mutation_id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      table_name TEXT NOT NULL,
+      record_id TEXT NOT NULL,
+      applied_at TEXT NOT NULL
+    );
+  `);
+
+  // Safe non-destructive additive migrations for existing SQLite databases
+  const ensureColumn = (table: string, column: string, definition: string) => {
+    const cols = queryAll<{ name: string }>(db, `PRAGMA table_info(${table})`);
+    if (!cols.some((c) => c.name === column)) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
+  };
+
+  ensureColumn('certificates', 'course_or_competition', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn('certificates', 'style_config', "TEXT NOT NULL DEFAULT '{}'");
+  ensureColumn('recitations', 'pages_count', 'REAL NOT NULL DEFAULT 0');
+
+  ensureColumn('center_settings', 'center_display_name', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn('center_settings', 'director_name', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn('center_settings', 'logo_data_url', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn('center_settings', 'logo_deleted', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('center_settings', 'logo_position', "TEXT NOT NULL DEFAULT 'top-center'");
+  ensureColumn('center_settings', 'logo_size', 'INTEGER NOT NULL DEFAULT 160');
+  ensureColumn('center_settings', 'stamp_label', "TEXT NOT NULL DEFAULT 'ختم مركز العجمي القديم'");
+  ensureColumn('center_settings', 'signature_data_url', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn('center_settings', 'certificate_templates', "TEXT NOT NULL DEFAULT '[]'");
+
+  db.exec(`
+    UPDATE center_settings
+    SET center_display_name = 'مركز العجمي القديم لتعليم وتحفيظ القرآن الكريم والسنة النبوية'
+    WHERE center_id = 'ctr-ajami' AND (center_display_name IS NULL OR center_display_name = '');
+
+    INSERT OR IGNORE INTO user_permissions (user_id, permission_key)
+    SELECT id, 'manage_students' FROM users WHERE role = 'teacher' AND deleted = 0;
   `);
 }

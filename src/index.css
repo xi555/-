@@ -76,16 +76,53 @@
   }
 }
 
-/* Print styles for Reports & Certificate Studio */
+.font-amiri {
+  font-family: 'Amiri', 'Cairo', serif;
+}
+
+.font-cairo {
+  font-family: 'Cairo', system-ui, sans-serif;
+}
+
+/* Print styles for Reports & A4 Landscape Certificate Studio */
+@page {
+  size: A4 landscape;
+  margin: 0;
+}
+
 @media print {
   .no-print {
     display: none !important;
   }
+  html,
   body {
     background: #ffffff !important;
     color: #0F172A !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
   }
   .print-only {
     display: block !important;
+  }
+  body.printing-certificate * {
+    visibility: hidden !important;
+  }
+  body.printing-certificate #certificate-a4-print-sheet,
+  body.printing-certificate #certificate-a4-print-sheet * {
+    visibility: visible !important;
+  }
+  body.printing-certificate #certificate-a4-print-sheet {
+    position: fixed !important;
+    inset: 0 !important;
+    width: 297mm !important;
+    height: 210mm !important;
+    max-width: none !important;
+    margin: 0 !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+    z-index: 99999 !important;
+    page-break-after: avoid !important;
   }
 }

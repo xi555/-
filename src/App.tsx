@@ -24,8 +24,62 @@ import { CirclesModule, TeachersModule } from './components/modules/TeachersAndC
 import { SkeletonRows } from './components/ui/CommonUI.tsx';
 import { ItqanProvider, useItqan } from './context/ItqanContext.tsx';
 
+interface ErrorBoundaryState {
+  hasError: boolean;
+  errorMessage: string;
+}
+
+class AppErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  ErrorBoundaryState
+> {
+  constructor(props: { children: React.ReactNode }) {
+    super(props);
+    this.state = { hasError: false, errorMessage: '' };
+  }
+
+  static getDerivedStateFromError(error: Error): ErrorBoundaryState {
+    return {
+      hasError: true,
+      errorMessage: error?.message || 'حدث خطأ غير متوقع في واجهة النظام.',
+    };
+  }
+
+  componentDidCatch(error: Error, info: React.ErrorInfo): void {
+    console.error('AppErrorBoundary caught error:', error, info);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div
+          dir="rtl"
+          className="min-h-screen flex items-center justify-center bg-[#F8FAFC] dark:bg-[#0B1120] p-6"
+        >
+          <div className="max-w-md w-full rounded-3xl border border-rose-200 dark:border-rose-900 bg-white dark:bg-slate-900 p-7 shadow-sm space-y-4 text-center">
+            <h1 className="text-lg font-bold text-slate-900 dark:text-white">
+              تعذر تحميل الشاشة الحالية
+            </h1>
+            <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+              {this.state.errorMessage}
+            </p>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="w-full rounded-xl bg-[#064E3B] py-2.5 text-sm font-semibold text-white hover:bg-[#053d2e] transition-colors"
+            >
+              إعادة تحميل الصفحة
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 const ItqanRouter: React.FC = () => {
-  const { user, bundle, activeSection } = useItqan();
+  const { user, bundle, activeSection, isRestoringSession } = useItqan();
   const [splashDone, setSplashDone] = useState(false);
 
   const handleSplashComplete = useCallback(() => {
@@ -34,6 +88,16 @@ const ItqanRouter: React.FC = () => {
 
   if (!splashDone) {
     return <SplashAndOnboarding onComplete={handleSplashComplete} />;
+  }
+
+  if (isRestoringSession) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#F8FAFC] dark:bg-[#0B1120] p-6">
+        <div className="w-full max-w-lg">
+          <SkeletonRows rows={4} />
+        </div>
+      </div>
+    );
   }
 
   if (!user || user.must_change_password === 1) {
@@ -104,8 +168,10 @@ const ItqanRouter: React.FC = () => {
 
 export default function App() {
   return (
-    <ItqanProvider>
-      <ItqanRouter />
-    </ItqanProvider>
+    <AppErrorBoundary>
+      <ItqanProvider>
+        <ItqanRouter />
+      </ItqanProvider>
+    </AppErrorBoundary>
   );
 }

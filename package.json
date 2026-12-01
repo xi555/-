@@ -9,9 +9,11 @@
     "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "test:activation": "node scripts/verify-user-activation-persistence.mjs"
   },
   "dependencies": {
+    "@fontsource/amiri": "^5.3.0",
     "@fontsource/cairo": "^5.3.0",
     "@fontsource/ibm-plex-mono": "^5.3.0",
     "@google/genai": "^2.4.0",
@@ -19,6 +21,7 @@
     "@types/qrcode": "^1.5.6",
     "@vitejs/plugin-react": "^6.1.1",
     "dotenv": "^17.2.3",
+    "eslint": "^10.16.0",
     "express": "^4.21.2",
     "idb": "^8.0.4",
     "jspdf": "^4.2.1",

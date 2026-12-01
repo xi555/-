@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import type { Database } from 'sql.js';
 import { QURAN_SURAHS } from '../src/data/quranSurahs.ts';
 import { ALL_PERMISSIONS, DEFAULT_ROLE_PERMISSIONS, hashPassword } from './auth.ts';
-import { persistDbNow, queryOne, runSql } from './db.ts';
+import { queryOne, runSql } from './db.ts';
 
 const DEFAULT_GRADING_SCALE = [
   { min: 90, max: 100, label: 'ممتاز' },
@@ -114,15 +114,23 @@ export function seedPreviewCentersData(db: Database, previewTempPassword?: strin
       [c.id, c.code, c.name, c.governorate, c.region, c.address, c.director_name, c.phone, c.founded_at, c.supervising_body, c.status, c.notes, now, now]
     );
 
+    const displayCenterName =
+      c.id === 'ctr-ajami'
+        ? 'مركز العجمي القديم لتعليم وتحفيظ القرآن الكريم والسنة النبوية'
+        : `${c.name} لتعليم وتحفيظ القرآن الكريم`;
+
     runSql(
       db,
-      `INSERT INTO center_settings (center_id, work_days, default_start_time, default_end_time, absence_alert_threshold, passing_score, grading_scale, default_certificate_template, report_header, hijri_offset)
-       VALUES (?, ?, '16:00', '18:00', 3, 60, ?, 'emerald_royal', ?, 0)`,
+      `INSERT INTO center_settings (center_id, work_days, default_start_time, default_end_time, absence_alert_threshold, passing_score, grading_scale, default_certificate_template, report_header, hijri_offset, center_display_name, director_name, logo_data_url, logo_deleted, logo_position, logo_size, stamp_label, signature_data_url, certificate_templates)
+       VALUES (?, ?, '16:00', '18:00', 3, 60, ?, 'emerald_royal', ?, 0, ?, ?, '', 0, 'top-center', 160, ?, '', '[]')`,
       [
         c.id,
         JSON.stringify(['السبت', 'الأحد', 'الاثنين', 'الثلاثاء', 'الأربعاء', 'الخميس']),
         JSON.stringify(DEFAULT_GRADING_SCALE),
         `إتقان — ${c.name}`,
+        displayCenterName,
+        c.director_name,
+        `ختم ${c.name}`,
       ]
     );
   }
@@ -948,8 +956,6 @@ export function seedPreviewCentersData(db: Database, previewTempPassword?: strin
      VALUES (?, 'ctr-ajami', 'center', 'ctr-ajami', 'اختبار', 'موعد اختبار إتقان الفاتحة الأسبوع القادم', 'يرجى استكمال ترشيح الطلاب في حلقات التمهيدي قبل يوم الخميس.', 'إدارة مركز العجمي القديم', '[]', 1, ?, ?, 0)`,
     ['ntf-2', now, now]
   );
-
-  persistDbNow();
 }
 
 export function createInitialSuperAdmin(

@@ -1,9 +1,9 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { AlertTriangle, Check, CheckSquare, FileSpreadsheet, Printer, RefreshCw, Save, UserMinus } from 'lucide-react';
+import { AlertTriangle, Check, CheckSquare, FileSpreadsheet, Printer, RefreshCw, Save, Trash2, UserMinus } from 'lucide-react';
 import { useItqan } from '../../context/ItqanContext.tsx';
 import type { AttendanceStatus } from '../../types/itqan.ts';
 import { exportArabicTableToPdf, exportToExcel } from '../../utils/exportTools.ts';
-import { EmptyState, PageHeader } from '../ui/CommonUI.tsx';
+import { ConfirmDeleteModal, EmptyState, PageHeader } from '../ui/CommonUI.tsx';
 
 const ATTENDANCE_STATUSES: AttendanceStatus[] = ['حاضر', 'غائب', 'غائب بعذر', 'متأخر'];
 
@@ -13,6 +13,8 @@ export const AttendanceModule: React.FC = () => {
   const [circleId, setCircleId] = useState('');
   const [draftMap, setDraftMap] = useState<Record<string, { status: AttendanceStatus; reason: string }>>({});
   const [saving, setSaving] = useState(false);
+  const [confirmDeleteSheet, setConfirmDeleteSheet] = useState(false);
+  const [deletingSheet, setDeletingSheet] = useState(false);
 
   const circles = useMemo(() => {
     if (!bundle) return [];
@@ -247,6 +249,17 @@ export const AttendanceModule: React.FC = () => {
             <Check className="w-4 h-4 text-emerald-600" />
             <span>تحديد الجميع حاضرين</span>
           </button>
+          {existingSession && hasPermission('manage_attendance') && (
+            <button
+              type="button"
+              data-testid="delete-attendance-sheet-btn"
+              onClick={() => setConfirmDeleteSheet(true)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-rose-200 dark:border-rose-800 bg-rose-50/80 dark:bg-rose-950/30 px-3.5 py-2.5 text-xs font-semibold text-rose-700 dark:text-rose-300 hover:bg-rose-100 min-h-[42px]"
+            >
+              <Trash2 className="w-4 h-4" />
+              <span>حذف الكشف</span>
+            </button>
+          )}
           <button
             type="button"
             disabled={saving || sheetStudents.length === 0}
@@ -403,6 +416,27 @@ export const AttendanceModule: React.FC = () => {
           )}
         </div>
       </div>
+
+      <ConfirmDeleteModal
+        open={confirmDeleteSheet}
+        onClose={() => setConfirmDeleteSheet(false)}
+        onConfirm={async () => {
+          if (!existingSession) return;
+          setDeletingSheet(true);
+          try {
+            await mutateRecord('attendance_sessions', 'delete', existingSession);
+            notifyToast('تم حذف كشف الحضور والغياب المحدد بنجاح', 'info');
+            setConfirmDeleteSheet(false);
+          } finally {
+            setDeletingSheet(false);
+          }
+        }}
+        title="تأكيد حذف كشف الحضور"
+        itemName={selectedCircle ? `${selectedCircle.name} (${date})` : date}
+        description="سيتم حذف كشف الحضور والغياب لهذا التاريخ ولن يُحتسب ضمن نسب الحضور والغياب."
+        busy={deletingSheet}
+        confirmTestId="confirm-delete-attendance-btn"
+      />
     </div>
   );
 };

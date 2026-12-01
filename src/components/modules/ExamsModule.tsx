@@ -1,10 +1,10 @@
 import React, { useMemo, useState } from 'react';
-import { Award, CheckCircle2, ClipboardCheck, FileSpreadsheet, Plus } from 'lucide-react';
+import { Award, CheckCircle2, ClipboardCheck, FileSpreadsheet, Plus, Trash2 } from 'lucide-react';
 import { useItqan } from '../../context/ItqanContext.tsx';
 import type { Exam, ExamResult, ExamType } from '../../types/itqan.ts';
 import { computeGradeLabel } from '../../utils/arabic.ts';
 import { exportArabicTableToPdf, exportToExcel } from '../../utils/exportTools.ts';
-import { EmptyState, Modal, PageHeader } from '../ui/CommonUI.tsx';
+import { ConfirmDeleteModal, EmptyState, Modal, PageHeader } from '../ui/CommonUI.tsx';
 
 const EXAM_TYPES: ExamType[] = [
   'اختبار حفظ',
@@ -24,6 +24,9 @@ export const ExamsModule: React.FC = () => {
 
   const [createOpen, setCreateOpen] = useState(false);
   const [selectedExam, setSelectedExam] = useState<Exam | null>(null);
+  const [confirmDeleteExam, setConfirmDeleteExam] = useState<Exam | null>(null);
+  const [confirmDeleteResult, setConfirmDeleteResult] = useState<ExamResult | null>(null);
+  const [deletingItem, setDeletingItem] = useState(false);
   const [gradeForm, setGradeForm] = useState({
     student_id: '',
     mem_score: 45,
@@ -216,9 +219,22 @@ export const ExamsModule: React.FC = () => {
                 className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 flex flex-col justify-between"
               >
                 <div>
-                  <p className="text-xs text-slate-500">
-                    {ex.type} · {center?.name} · {ex.date}
-                  </p>
+                  <div className="flex items-start justify-between gap-2">
+                    <p className="text-xs text-slate-500">
+                      {ex.type} · {center?.name} · {ex.date}
+                    </p>
+                    {canManage && (
+                      <button
+                        type="button"
+                        data-testid={`delete-exam-${ex.id}`}
+                        onClick={() => setConfirmDeleteExam(ex)}
+                        className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 shrink-0"
+                        title="حذف الاختبار"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    )}
+                  </div>
                   <h3 className="text-base font-bold text-slate-900 dark:text-white mt-1">{ex.name}</h3>
                   <p className="text-xs text-slate-600 dark:text-slate-300 mt-1.5">المقرر: {ex.syllabus || '—'}</p>
                   <p className="text-xs text-slate-500 mt-1">
@@ -399,6 +415,7 @@ export const ExamsModule: React.FC = () => {
                     <th className="py-2.5 px-3">الأداء</th>
                     <th className="py-2.5 px-3">النسبة والتقدير</th>
                     <th className="py-2.5 px-3">الحالة</th>
+                    {canManage && <th className="py-2.5 px-3 text-left">إجراءات</th>}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -419,12 +436,25 @@ export const ExamsModule: React.FC = () => {
                           </span>{' '}
                           · {r.status}
                         </td>
+                        {canManage && (
+                          <td className="py-2.5 px-3 text-left">
+                            <button
+                              type="button"
+                              data-testid={`delete-exam-result-${r.id}`}
+                              onClick={() => setConfirmDeleteResult(r)}
+                              className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30"
+                              title="حذف النتيجة"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </td>
+                        )}
                       </tr>
                     );
                   })}
                   {examResults.length === 0 && (
                     <tr>
-                      <td colSpan={6} className="py-6 text-center text-slate-500">
+                      <td colSpan={canManage ? 7 : 6} className="py-6 text-center text-slate-500">
                         لم تُرصد نتائج لهذا الاختبار بعد
                       </td>
                     </tr>
@@ -546,6 +576,53 @@ export const ExamsModule: React.FC = () => {
           </button>
         </form>
       </Modal>
+
+      <ConfirmDeleteModal
+        open={!!confirmDeleteExam}
+        onClose={() => setConfirmDeleteExam(null)}
+        onConfirm={async () => {
+          if (!confirmDeleteExam) return;
+          setDeletingItem(true);
+          try {
+            await mutateRecord('exams', 'delete', confirmDeleteExam);
+            if (selectedExam?.id === confirmDeleteExam.id) setSelectedExam(null);
+            notifyToast(`تم حذف الاختبار «${confirmDeleteExam.name}» ونتائجه`, 'info');
+            setConfirmDeleteExam(null);
+          } finally {
+            setDeletingItem(false);
+          }
+        }}
+        title="تأكيد حذف الاختبار"
+        itemName={confirmDeleteExam?.name}
+        description="سيتم حذف الاختبار وجميع الدرجات والنتائج المرصودة تحته."
+        busy={deletingItem}
+        confirmTestId="confirm-delete-exam-btn"
+      />
+
+      <ConfirmDeleteModal
+        open={!!confirmDeleteResult}
+        onClose={() => setConfirmDeleteResult(null)}
+        onConfirm={async () => {
+          if (!confirmDeleteResult) return;
+          setDeletingItem(true);
+          try {
+            await mutateRecord('exam_results', 'delete', confirmDeleteResult);
+            notifyToast('تم حذف نتيجة الاختبار بنجاح', 'info');
+            setConfirmDeleteResult(null);
+          } finally {
+            setDeletingItem(false);
+          }
+        }}
+        title="تأكيد حذف النتيجة"
+        itemName={
+          confirmDeleteResult
+            ? bundle.students.find((s) => s.id === confirmDeleteResult.student_id)?.full_name || 'نتيجة طالب'
+            : undefined
+        }
+        description="سيتم حذف نتيجة الطالب المرصودة في هذا الاختبار."
+        busy={deletingItem}
+        confirmTestId="confirm-delete-exam-result-btn"
+      />
     </div>
   );
 };

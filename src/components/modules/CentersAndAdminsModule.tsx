@@ -1,8 +1,9 @@
 import React, { useState } from 'react';
-import { Building2, Edit3, Eye, Plus, Shield, UserPlus } from 'lucide-react';
+import { Building2, Edit3, Eye, Plus, Power, Shield, Trash2, UserPlus } from 'lucide-react';
 import { useItqan } from '../../context/ItqanContext.tsx';
+import { aggregateMemorizedPages, formatPagesCount } from '../../data/quranSurahs.ts';
 import type { Center, PermissionKey, UserAccount } from '../../types/itqan.ts';
-import { EmptyState, Modal, PageHeader } from '../ui/CommonUI.tsx';
+import { EmptyState, ConfirmDeleteModal, Modal, PageHeader } from '../ui/CommonUI.tsx';
 
 const PERMISSION_LABELS: Array<{ key: PermissionKey; label: string }> = [
   { key: 'manage_students', label: 'إدارة الطلاب' },
@@ -27,10 +28,13 @@ const PERMISSION_LABELS: Array<{ key: PermissionKey; label: string }> = [
 ];
 
 export const CentersModule: React.FC = () => {
-  const { bundle, mutateRecord, notifyToast, setSelectedCenterFilter, setActiveSection } = useItqan();
+  const { user, bundle, mutateRecord, notifyToast, setSelectedCenterFilter, setActiveSection } = useItqan();
   const [formOpen, setFormOpen] = useState(false);
   const [editing, setEditing] = useState<Center | null>(null);
   const [viewingCenter, setViewingCenter] = useState<Center | null>(null);
+  const [confirmDeleteCenter, setConfirmDeleteCenter] = useState<Center | null>(null);
+  const [deletingCenter, setDeletingCenter] = useState(false);
+  const canDeleteCenter = user?.role === 'super_admin';
 
   const [form, setForm] = useState({
     name: '',
@@ -96,6 +100,19 @@ export const CentersModule: React.FC = () => {
     setFormOpen(false);
   };
 
+  const handleDeleteCenter = async () => {
+    if (!confirmDeleteCenter) return;
+    setDeletingCenter(true);
+    try {
+      await mutateRecord('centers', 'delete', confirmDeleteCenter);
+      if (viewingCenter?.id === confirmDeleteCenter.id) setViewingCenter(null);
+      notifyToast(`تم حذف المركز «${confirmDeleteCenter.name}» وجميع بياناته التابعة`, 'info');
+      setConfirmDeleteCenter(null);
+    } finally {
+      setDeletingCenter(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <PageHeader
@@ -127,6 +144,7 @@ export const CentersModule: React.FC = () => {
             const stCount = bundle.students.filter((s) => s.center_id === c.id).length;
             const tchCount = bundle.teachers.filter((t) => t.center_id === c.id).length;
             const cirCount = bundle.circles.filter((cir) => cir.center_id === c.id).length;
+            const centerPages = aggregateMemorizedPages(bundle.recitations.filter((r) => r.center_id === c.id));
             return (
               <div
                 key={c.id}
@@ -140,14 +158,27 @@ export const CentersModule: React.FC = () => {
                       </p>
                       <h3 className="text-base font-bold text-slate-900 dark:text-white mt-1">{c.name}</h3>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => openEdit(c)}
-                      className="p-2 rounded-xl text-slate-400 hover:text-slate-700 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800"
-                      title="تعديل المركز"
-                    >
-                      <Edit3 className="w-4 h-4" />
-                    </button>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => openEdit(c)}
+                        className="p-2 rounded-xl text-slate-400 hover:text-slate-700 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800"
+                        title="تعديل المركز"
+                      >
+                        <Edit3 className="w-4 h-4" />
+                      </button>
+                      {canDeleteCenter && (
+                        <button
+                          type="button"
+                          data-testid={`delete-center-${c.id}`}
+                          onClick={() => setConfirmDeleteCenter(c)}
+                          className="p-2 rounded-xl text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30"
+                          title="حذف المركز"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      )}
+                    </div>
                   </div>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-2">
                     {c.governorate} · {c.region} · مدير المركز: {c.director_name || 'غير محدد'}
@@ -164,6 +195,20 @@ export const CentersModule: React.FC = () => {
                     <div>
                       <p className="text-[11px] text-slate-500 dark:text-slate-400">الحلقات</p>
                       <p className="text-sm font-bold text-slate-900 dark:text-white tabular-nums">{cirCount}</p>
+                    </div>
+                  </div>
+                  <div className="mt-2 grid grid-cols-2 gap-2 text-center rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200/70 dark:border-emerald-900/60 p-2">
+                    <div>
+                      <p className="text-[10px] text-slate-500 dark:text-slate-400">صفحات الحفظ اليوم</p>
+                      <p className="text-xs font-bold text-[#064E3B] dark:text-emerald-400 font-mono-num tabular-nums">
+                        {formatPagesCount(centerPages.todayPages)} صفحة
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-[10px] text-slate-500 dark:text-slate-400">إجمالي الصفحات المحفوظة</p>
+                      <p className="text-xs font-bold text-slate-900 dark:text-white font-mono-num tabular-nums">
+                        {formatPagesCount(centerPages.totalPages)} صفحة
+                      </p>
                     </div>
                   </div>
                 </div>
@@ -316,9 +361,13 @@ export const CentersModule: React.FC = () => {
         subtitle={viewingCenter ? `${viewingCenter.code} · ${viewingCenter.address}` : ''}
         maxWidth="max-w-3xl"
       >
-        {viewingCenter && (
+        {viewingCenter && (() => {
+          const viewingPages = aggregateMemorizedPages(
+            bundle.recitations.filter((r) => r.center_id === viewingCenter.id)
+          );
+          return (
           <div className="space-y-5 text-sm">
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 text-xs">
               <div className="rounded-xl bg-slate-50 dark:bg-slate-800 p-3">
                 <p className="text-slate-500">مدير المركز</p>
                 <p className="font-bold mt-1">{viewingCenter.director_name || '—'}</p>
@@ -335,6 +384,18 @@ export const CentersModule: React.FC = () => {
                 <p className="text-slate-500">الجهة المشرفة</p>
                 <p className="font-bold mt-1">{viewingCenter.supervising_body || '—'}</p>
               </div>
+              <div className="rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200/70 dark:border-emerald-900/60 p-3">
+                <p className="text-slate-500">حفظ اليوم بالمركز</p>
+                <p className="font-mono-num font-bold mt-1 text-[#064E3B] dark:text-emerald-400">
+                  {formatPagesCount(viewingPages.todayPages)} صفحة
+                </p>
+              </div>
+              <div className="rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200/70 dark:border-emerald-900/60 p-3">
+                <p className="text-slate-500">إجمالي الصفحات المحفوظة</p>
+                <p className="font-mono-num font-bold mt-1 text-slate-900 dark:text-white">
+                  {formatPagesCount(viewingPages.totalPages)} صفحة
+                </p>
+              </div>
             </div>
 
             <div>
@@ -345,13 +406,19 @@ export const CentersModule: React.FC = () => {
                   .map((cir) => {
                     const tch = bundle.teachers.find((t) => t.id === cir.teacher_id);
                     const count = bundle.students.filter((s) => s.circle_id === cir.id).length;
+                    const cirPages = aggregateMemorizedPages(bundle.recitations.filter((r) => r.circle_id === cir.id));
                     return (
-                      <div key={cir.id} className="p-3 flex items-center justify-between text-xs">
+                      <div key={cir.id} className="p-3 flex items-center justify-between text-xs gap-2">
                         <div>
                           <p className="font-bold text-slate-900 dark:text-white">{cir.name}</p>
                           <p className="text-slate-500">المحفظ: {tch?.full_name || 'غير مسند'}</p>
                         </div>
-                        <span className="font-mono-num font-semibold">{count} طالب</span>
+                        <div className="text-left font-mono-num">
+                          <span className="font-semibold block">{count} طالب</span>
+                          <span className="text-[11px] text-[#064E3B] dark:text-emerald-400">
+                            اليوم {formatPagesCount(cirPages.todayPages)} ص · الإجمالي {formatPagesCount(cirPages.totalPages)} ص
+                          </span>
+                        </div>
                       </div>
                     );
                   })}
@@ -374,19 +441,47 @@ export const CentersModule: React.FC = () => {
                 )}
               </div>
             </div>
+            {canDeleteCenter && (
+              <div className="pt-2 border-t border-slate-200 dark:border-slate-800 flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteCenter(viewingCenter)}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-rose-200 dark:border-rose-800 bg-rose-50/80 dark:bg-rose-950/40 px-3.5 py-2 text-xs font-semibold text-rose-700 dark:text-rose-300 hover:bg-rose-100"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>حذف المركز نهائيًا</span>
+                </button>
+              </div>
+            )}
           </div>
-        )}
+          );
+        })()}
       </Modal>
+
+      <ConfirmDeleteModal
+        open={!!confirmDeleteCenter}
+        onClose={() => setConfirmDeleteCenter(null)}
+        onConfirm={handleDeleteCenter}
+        title="تأكيد حذف المركز"
+        itemName={confirmDeleteCenter?.name}
+        description="سيؤدي حذف المركز إلى إزالة جميع الحلقات والطلاب والمحفظين والتسميعات والاختبارات والشهادات وحسابات الدخول المرتبطة به."
+        warning="تأكد من أخذ نسخة احتياطية قبل حذف المركز لأن هذه العملية تُزيل كامل بياناته."
+        busy={deletingCenter}
+        confirmTestId="confirm-delete-center-btn"
+      />
     </div>
   );
 };
 
 export const AdminsModule: React.FC = () => {
-  const { bundle, createOrUpdateUser, notifyToast } = useItqan();
+  const { user, bundle, isOnline, isLocalOfflineSession, createOrUpdateUser, toggleUserStatus, deleteUserAccount, notifyToast } = useItqan();
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<UserAccount | null>(null);
   const [saving, setSaving] = useState(false);
+  const [busyUserId, setBusyUserId] = useState<string | null>(null);
+  const [confirmDeleteUser, setConfirmDeleteUser] = useState<UserAccount | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const accountsLockedOffline = !isOnline || isLocalOfflineSession;
 
   const [form, setForm] = useState({
     full_name: '',
@@ -407,6 +502,10 @@ export const AdminsModule: React.FC = () => {
   const admins = bundle.users.filter((u) => u.role === 'admin' || u.role === 'super_admin');
 
   const openCreate = () => {
+    if (accountsLockedOffline) {
+      notifyToast('إنشاء الحسابات الجديدة يتطلب اتصالًا بالإنترنت والخادم', 'warning');
+      return;
+    }
     setEditing(null);
     setErrorMsg(null);
     setForm({
@@ -426,6 +525,10 @@ export const AdminsModule: React.FC = () => {
   };
 
   const openEdit = (u: UserAccount) => {
+    if (accountsLockedOffline) {
+      notifyToast('تعديل حسابات الدخول والصلاحيات يتطلب اتصالًا بالإنترنت والخادم', 'warning');
+      return;
+    }
     setEditing(u);
     setErrorMsg(null);
     setForm({
@@ -462,6 +565,7 @@ export const AdminsModule: React.FC = () => {
         id: editing?.id,
         ...form,
         center_id: form.role === 'super_admin' ? null : form.center_id || null,
+        source: 'لوحة الإداريين',
       });
       notifyToast(editing ? 'تم تحديث بيانات وصلاحيات الإداري' : 'تم إنشاء حساب الإداري بكلمة مرور مؤقتة');
       setModalOpen(false);
@@ -469,6 +573,37 @@ export const AdminsModule: React.FC = () => {
       setErrorMsg(err instanceof Error ? err.message : 'تعذر الحفظ');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleToggleAdminStatus = async (target: UserAccount) => {
+    if (accountsLockedOffline) {
+      notifyToast('تعديل حالة تفعيل الحساب يتطلب اتصالًا بالخادم', 'warning');
+      return;
+    }
+    const nextStatus: 'نشط' | 'موقوف' = target.status === 'نشط' ? 'موقوف' : 'نشط';
+    setBusyUserId(target.id);
+    try {
+      await toggleUserStatus(target.id, nextStatus, 'لوحة الإداريين');
+      notifyToast(nextStatus === 'نشط' ? `تم تفعيل حساب ${target.full_name}` : `تم إيقاف حساب ${target.full_name}`);
+    } catch (err) {
+      notifyToast(err instanceof Error ? err.message : 'تعذر تغيير حالة الحساب', 'error');
+    } finally {
+      setBusyUserId(null);
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!confirmDeleteUser) return;
+    setBusyUserId(confirmDeleteUser.id);
+    try {
+      await deleteUserAccount(confirmDeleteUser.id);
+      notifyToast(`تم حذف/أرشفة حساب ${confirmDeleteUser.full_name}`, 'info');
+      setConfirmDeleteUser(null);
+    } catch (err) {
+      notifyToast(err instanceof Error ? err.message : 'تعذر حذف الحساب', 'error');
+    } finally {
+      setBusyUserId(null);
     }
   };
 
@@ -481,13 +616,21 @@ export const AdminsModule: React.FC = () => {
           <button
             type="button"
             onClick={openCreate}
-            className="inline-flex items-center gap-2 rounded-xl bg-[#064E3B] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#053d2e]"
+            disabled={accountsLockedOffline}
+            title={accountsLockedOffline ? 'إنشاء الحسابات الجديدة غير متاح دون اتصال بالإنترنت' : undefined}
+            className="inline-flex items-center gap-2 rounded-xl bg-[#064E3B] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#053d2e] disabled:opacity-45 disabled:cursor-not-allowed"
           >
             <UserPlus className="w-4 h-4" />
             <span>إضافة إداري / مسؤول</span>
           </button>
         }
       />
+
+      {accountsLockedOffline && (
+        <div className="rounded-2xl border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 p-4 text-xs text-amber-900 dark:text-amber-200">
+          وضع عدم الاتصال: لا يُسمح بإنشاء حسابات جديدة أو تعديل الصلاحيات دون اتصال بالإنترنت؛ لحماية أمان الحسابات وتشفير كلمات المرور على الخادم.
+        </div>
+      )}
 
       <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
         <div className="overflow-x-auto">
@@ -525,13 +668,42 @@ export const AdminsModule: React.FC = () => {
                       </span>
                     </td>
                     <td className="py-3 px-4">
-                      <button
-                        type="button"
-                        onClick={() => openEdit(u)}
-                        className="text-xs font-semibold text-[#064E3B] dark:text-emerald-400 hover:underline"
-                      >
-                        تعديل الصلاحيات
-                      </button>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => openEdit(u)}
+                          className="text-xs font-semibold text-[#064E3B] dark:text-emerald-400 hover:underline"
+                        >
+                          تعديل الصلاحيات
+                        </button>
+                        {u.id !== user?.id && (
+                          <>
+                            <button
+                              type="button"
+                              disabled={accountsLockedOffline || busyUserId === u.id}
+                              onClick={() => handleToggleAdminStatus(u)}
+                              className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold border transition-colors disabled:opacity-40 ${
+                                u.status === 'نشط'
+                                  ? 'border-amber-200 dark:border-amber-800 text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/30'
+                                  : 'border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/30'
+                              }`}
+                            >
+                              <Power className="w-3 h-3" />
+                              <span>{u.status === 'نشط' ? 'إلغاء التفعيل' : 'تفعيل'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={accountsLockedOffline || busyUserId === u.id}
+                              onClick={() => setConfirmDeleteUser(u)}
+                              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold border border-rose-200 dark:border-rose-800 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 disabled:opacity-40"
+                              title="حذف الحساب"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              <span>حذف</span>
+                            </button>
+                          </>
+                        )}
+                      </div>
                     </td>
                   </tr>
                 );
@@ -717,6 +889,39 @@ export const AdminsModule: React.FC = () => {
             </button>
           </div>
         </form>
+      </Modal>
+
+      <Modal
+        open={!!confirmDeleteUser}
+        onClose={() => setConfirmDeleteUser(null)}
+        title="تأكيد حذف / أرشفة حساب الإداري"
+        maxWidth="max-w-md"
+      >
+        {confirmDeleteUser && (
+          <div className="space-y-4 text-xs sm:text-sm">
+            <p className="text-slate-700 dark:text-slate-300 leading-relaxed">
+              هل تريد حذف/أرشفة حساب <strong>{confirmDeleteUser.full_name}</strong> ({confirmDeleteUser.national_id})؟
+              سيُمنع الحساب من تسجيل الدخول وتُسجل العملية في السجل الرقابي بشكل دائم.
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteUser(null)}
+                className="rounded-xl border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs font-semibold"
+              >
+                تراجع
+              </button>
+              <button
+                type="button"
+                disabled={busyUserId === confirmDeleteUser.id}
+                onClick={handleConfirmDelete}
+                className="rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+              >
+                {busyUserId === confirmDeleteUser.id ? 'جاري التنفيذ...' : 'تأكيد الحذف'}
+              </button>
+            </div>
+          </div>
+        )}
       </Modal>
     </div>
   );

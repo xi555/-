@@ -1,7 +1,9 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Archive,
   ArrowRightLeft,
+  Award,
+  Database,
   Edit3,
   Eye,
   MessageCircle,
@@ -10,10 +12,22 @@ import {
   Printer,
   RefreshCw,
   Search,
+  Trash2,
   Users,
 } from 'lucide-react';
 import { useItqan } from '../../context/ItqanContext.tsx';
-import { computeStudentQuranProgress, getSurahByNumber } from '../../data/quranSurahs.ts';
+import {
+  aggregateMemorizedPages,
+  computeStudentQuranProgress,
+  formatPagesCount,
+  getRecitationMemorizedPages,
+  getSurahByNumber,
+} from '../../data/quranSurahs.ts';
+import {
+  getCachedStudentProfile,
+  saveStudentProfilesCache,
+  type CachedStudentProfile,
+} from '../../db/offlineDb.ts';
 import type { Student, StudentStatus } from '../../types/itqan.ts';
 import { arabicIncludes } from '../../utils/arabic.ts';
 import { exportArabicTableToPdf, exportToExcel } from '../../utils/exportTools.ts';
@@ -39,6 +53,9 @@ export const StudentsModule: React.FC = () => {
   const {
     user,
     bundle,
+    isOnline,
+    isLocalOfflineSession,
+    cachedProfilesCount,
     selectedCenterFilter,
     mutateRecord,
     createOrUpdateUser,
@@ -46,6 +63,7 @@ export const StudentsModule: React.FC = () => {
     notifyToast,
     activeStudentIdForProfile,
     setActiveStudentIdForProfile,
+    openCertificateStudioForStudents,
   } = useItqan();
 
   const [query, setQuery] = useState('');
@@ -53,11 +71,14 @@ export const StudentsModule: React.FC = () => {
   const [circleFilter, setCircleFilter] = useState<string>('all');
   const [teacherFilter, setTeacherFilter] = useState<string>('all');
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [cachedProfileEntry, setCachedProfileEntry] = useState<CachedStudentProfile | null>(null);
 
   const [formOpen, setFormOpen] = useState(false);
   const [editing, setEditing] = useState<Student | null>(null);
   const [transferStudent, setTransferStudent] = useState<Student | null>(null);
   const [transferTarget, setTransferTarget] = useState({ center_id: '', circle_id: '', teacher_id: '', reason: '' });
+  const [deleteTargets, setDeleteTargets] = useState<Student[]>([]);
+  const [deletingStudents, setDeletingStudents] = useState(false);
   const [activeTab, setActiveTab] = useState<(typeof PROFILE_TABS)[number]>('البيانات الشخصية');
 
   const [form, setForm] = useState({
@@ -81,6 +102,7 @@ export const StudentsModule: React.FC = () => {
   });
 
   const canEdit = hasPermission('manage_students');
+  const canIssueCert = hasPermission('issue_certificates');
 
   const filteredStudents = useMemo(() => {
     if (!bundle) return [];
@@ -101,15 +123,38 @@ export const StudentsModule: React.FC = () => {
     });
   }, [bundle, selectedCenterFilter, statusFilter, circleFilter, teacherFilter, query]);
 
+  useEffect(() => {
+    if (!activeStudentIdForProfile) {
+      setCachedProfileEntry(null);
+      return;
+    }
+    let cancelled = false;
+    void getCachedStudentProfile(activeStudentIdForProfile)
+      .then((entry) => {
+        if (!cancelled) setCachedProfileEntry(entry);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeStudentIdForProfile, bundle]);
+
   if (!bundle) return null;
 
-  const profileStudent = activeStudentIdForProfile
+  const liveProfileStudent = activeStudentIdForProfile
     ? bundle.students.find((s) => s.id === activeStudentIdForProfile) || null
     : null;
+  const profileStudent = liveProfileStudent || cachedProfileEntry?.student || null;
 
-  const availableTeachers = bundle.teachers.filter(
-    (t) => !form.center_id || t.center_id === form.center_id
-  );
+  const isTeacherRole = user?.role === 'teacher';
+  const ownTeacherEntityId = isTeacherRole
+    ? user?.linked_entity_id || bundle.teachers.find((t) => t.national_id === user?.national_id)?.id || ''
+    : '';
+
+  const availableTeachers = bundle.teachers.filter((t) => {
+    if (isTeacherRole && ownTeacherEntityId) return t.id === ownTeacherEntityId;
+    return !form.center_id || t.center_id === form.center_id;
+  });
   // Dynamic circle list filtered automatically when selecting a teacher!
   const availableCircles = bundle.circles.filter((c) => {
     if (form.center_id && c.center_id !== form.center_id) return false;
@@ -123,8 +168,14 @@ export const StudentsModule: React.FC = () => {
     const defaultCenter =
       user?.center_id ||
       (selectedCenterFilter !== 'all' ? selectedCenterFilter : bundle.centers[0]?.id || '');
-    const firstTeacher = bundle.teachers.find((t) => t.center_id === defaultCenter);
-    const firstCircle = bundle.circles.find((c) => c.teacher_id === firstTeacher?.id);
+    const defaultTeacherId = isTeacherRole
+      ? ownTeacherEntityId
+      : bundle.teachers.find((t) => t.center_id === defaultCenter)?.id || '';
+    const firstCircle = bundle.circles.find(
+      (c) =>
+        (!defaultCenter || c.center_id === defaultCenter) &&
+        (c.teacher_id === defaultTeacherId || c.substitute_teacher_id === defaultTeacherId)
+    );
     setEditing(null);
     setForm({
       center_id: defaultCenter,
@@ -132,7 +183,7 @@ export const StudentsModule: React.FC = () => {
       national_id: '',
       birth_date: '',
       phone: '',
-      teacher_id: firstTeacher?.id || '',
+      teacher_id: defaultTeacherId,
       circle_id: firstCircle?.id || '',
       guardian_name: '',
       guardian_phone: '',
@@ -181,15 +232,17 @@ export const StudentsModule: React.FC = () => {
       return;
     }
 
+    const resolvedCenterId = (isTeacherRole && user?.center_id) || form.center_id;
+    const resolvedTeacherId = (isTeacherRole && ownTeacherEntityId) || form.teacher_id || null;
     const id = editing?.id || `std-${crypto.randomUUID().slice(0, 8)}`;
     await mutateRecord('students', 'upsert', {
       id,
-      center_id: form.center_id,
+      center_id: resolvedCenterId,
       full_name: form.full_name.trim(),
       national_id: nid,
       birth_date: form.birth_date,
       phone: form.phone.trim(),
-      teacher_id: form.teacher_id || null,
+      teacher_id: resolvedTeacherId,
       circle_id: form.circle_id || null,
       guardian_name: form.guardian_name.trim(),
       guardian_phone: form.guardian_phone.trim(),
@@ -205,18 +258,19 @@ export const StudentsModule: React.FC = () => {
       created_at: editing?.created_at || new Date().toISOString(),
     });
 
-    if (form.temp_password.trim().length >= 6) {
+    if (isOnline && !isLocalOfflineSession && form.temp_password.trim().length >= 6) {
       try {
         await createOrUpdateUser({
           national_id: nid,
           full_name: form.full_name.trim(),
           role: 'student',
-          center_id: form.center_id,
+          center_id: resolvedCenterId,
           phone: form.phone.trim(),
           birth_date: form.birth_date,
           job_title: 'طالب',
           temp_password: form.temp_password.trim(),
           linked_entity_id: id,
+          source: 'إدارة الطلاب',
         });
       } catch (err) {
         notifyToast(err instanceof Error ? err.message : 'تم حفظ الطالب دون إنشاء حساب الدخول', 'warning');
@@ -268,6 +322,33 @@ export const StudentsModule: React.FC = () => {
     setSelectedIds([]);
   };
 
+  const handleConfirmDeleteStudents = async () => {
+    if (deleteTargets.length === 0 || deletingStudents) return;
+    setDeletingStudents(true);
+    try {
+      const deletedSet = new Set<string>();
+      for (const st of deleteTargets) {
+        await mutateRecord('students', 'delete', { ...st });
+        deletedSet.add(st.id);
+      }
+      setSelectedIds((prev) => prev.filter((id) => !deletedSet.has(id)));
+      if (activeStudentIdForProfile && deletedSet.has(activeStudentIdForProfile)) {
+        setActiveStudentIdForProfile(null);
+      }
+      notifyToast(
+        deleteTargets.length === 1
+          ? `تم حذف الطالب ${deleteTargets[0].full_name} بنجاح`
+          : `تم حذف ${deleteTargets.length} طلاب بنجاح`,
+        'info'
+      );
+      setDeleteTargets([]);
+    } catch (err) {
+      notifyToast(err instanceof Error ? err.message : 'تعذر حذف الطالب حاليًا', 'error');
+    } finally {
+      setDeletingStudents(false);
+    }
+  };
+
   const handleExportSelectedExcel = () => {
     const list =
       selectedIds.length > 0 ? filteredStudents.filter((s) => selectedIds.includes(s.id)) : filteredStudents;
@@ -305,21 +386,110 @@ export const StudentsModule: React.FC = () => {
     link.click();
   };
 
+  const deleteConfirmModal = (
+    <Modal
+      open={deleteTargets.length > 0}
+      onClose={() => !deletingStudents && setDeleteTargets([])}
+      title={deleteTargets.length === 1 ? 'تأكيد حذف الطالب' : `تأكيد حذف ${deleteTargets.length} طلاب`}
+      maxWidth="max-w-md"
+    >
+      {deleteTargets.length > 0 && (
+        <div className="space-y-4 text-xs sm:text-sm">
+          {deleteTargets.length === 1 ? (
+            <p className="text-slate-700 dark:text-slate-300 leading-relaxed">
+              هل تريد حذف الطالب <strong>{deleteTargets[0].full_name}</strong> ({deleteTargets[0].national_id}) نهائيًا
+              من القوائم النشطة؟ سيؤدي ذلك إلى إزالة سجلات التسميع والحضور والنتائج المرتبطة به وإيقاف حساب دخوله إن وجد.
+              إذا كنت ترغب في الاحتفاظ بسجله، يمكنك اختيار <strong>أرشفة</strong> بدلًا من الحذف.
+            </p>
+          ) : (
+            <p className="text-slate-700 dark:text-slate-300 leading-relaxed">
+              هل تريد حذف <strong>{deleteTargets.length} طلاب</strong> نهائيًا من القوائم النشطة؟ سيؤدي ذلك إلى إزالة
+              سجلات التسميع والحضور والنتائج المرتبطة بهم وإيقاف حسابات دخولهم إن وجدت.
+            </p>
+          )}
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              disabled={deletingStudents}
+              onClick={() => setDeleteTargets([])}
+              className="rounded-xl border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs font-semibold"
+            >
+              تراجع
+            </button>
+            <button
+              type="button"
+              data-testid="confirm-delete-student-btn"
+              disabled={deletingStudents}
+              onClick={handleConfirmDeleteStudents}
+              className="rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+            >
+              {deletingStudents ? 'جاري الحذف...' : 'تأكيد الحذف'}
+            </button>
+          </div>
+        </div>
+      )}
+    </Modal>
+  );
+
   // Student Profile View
   if (profileStudent) {
     const center = bundle.centers.find((c) => c.id === profileStudent.center_id);
     const circle = bundle.circles.find((c) => c.id === profileStudent.circle_id);
     const teacher = bundle.teachers.find((t) => t.id === profileStudent.teacher_id);
-    const stAttendance = bundle.attendance_records.filter((r) => r.student_id === profileStudent.id);
-    const stRecitations = bundle.recitations.filter((r) => r.student_id === profileStudent.id);
+    const stAttendance = liveProfileStudent
+      ? bundle.attendance_records.filter((r) => r.student_id === profileStudent.id)
+      : cachedProfileEntry?.attendance_records || [];
+    const stRecitations = liveProfileStudent
+      ? bundle.recitations.filter((r) => r.student_id === profileStudent.id)
+      : cachedProfileEntry?.recitations || [];
     const stProgress = computeStudentQuranProgress(stRecitations);
-    const stResults = bundle.exam_results.filter((er) => er.student_id === profileStudent.id);
-    const stCerts = bundle.certificates.filter((c) => c.student_id === profileStudent.id);
-    const stPlans = bundle.memorization_plans.filter(
-      (p) =>
-        (p.target_type === 'student' && p.target_id === profileStudent.id) ||
-        (p.target_type === 'circle' && p.target_id === profileStudent.circle_id)
-    );
+    const stResults = liveProfileStudent
+      ? bundle.exam_results.filter((er) => er.student_id === profileStudent.id)
+      : cachedProfileEntry?.exam_results || [];
+    const stCerts = liveProfileStudent
+      ? bundle.certificates.filter((c) => c.student_id === profileStudent.id)
+      : cachedProfileEntry?.certificates || [];
+    const stPlans = liveProfileStudent
+      ? bundle.memorization_plans.filter(
+          (p) =>
+            (p.target_type === 'student' && p.target_id === profileStudent.id) ||
+            (p.target_type === 'circle' && p.target_id === profileStudent.circle_id)
+        )
+      : cachedProfileEntry?.plans || [];
+
+    const centerDisplayName = center?.name || cachedProfileEntry?.center_name || '—';
+    const circleDisplayName = circle?.name || cachedProfileEntry?.circle_name || 'بدون حلقة';
+    const teacherDisplayName = teacher?.full_name || cachedProfileEntry?.teacher_name || 'غير محدد';
+
+    const handleCacheSingleProfile = async () => {
+      const entry: CachedStudentProfile = {
+        student_id: profileStudent.id,
+        student: profileStudent,
+        center_name: centerDisplayName,
+        circle_name: circleDisplayName,
+        teacher_name: teacherDisplayName,
+        stats: {
+          unique_ayahs: stProgress.uniqueAyahsMemorized,
+          completion_percent: stProgress.completionPercent,
+          completed_surahs_count: stProgress.completedSurahs.length,
+          review_level: stProgress.reviewLevel,
+          attendance_count: stAttendance.length,
+          recitation_count: stRecitations.length,
+        },
+        attendance_records: stAttendance,
+        recitations: stRecitations,
+        exam_results: stResults.map((er) => {
+          const ex = bundle.exams.find((e) => e.id === er.exam_id);
+          return { ...er, exam_name: ex?.name, exam_date: ex?.date };
+        }),
+        certificates: stCerts,
+        plans: stPlans,
+        cached_at: new Date().toISOString(),
+      };
+      await saveStudentProfilesCache([entry]);
+      setCachedProfileEntry(entry);
+      notifyToast('تم حفظ وتحديث ملف الطالب محليًا للعرض دون إنترنت', 'success');
+    };
 
     return (
       <div className="space-y-5">
@@ -332,12 +502,32 @@ export const StudentsModule: React.FC = () => {
             >
               ← العودة إلى قائمة الطلاب
             </button>
-            <h1 className="text-xl sm:text-2xl font-bold text-slate-900 dark:text-white">{profileStudent.full_name}</h1>
+            <div className="flex flex-wrap items-center gap-2">
+              <h1 className="text-xl sm:text-2xl font-bold text-slate-900 dark:text-white">{profileStudent.full_name}</h1>
+              {cachedProfileEntry && (
+                <span
+                  data-testid="student-profile-cached-badge"
+                  className="inline-flex items-center gap-1 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300"
+                >
+                  <Database className="w-3 h-3" />
+                  <span>محفوظ للعرض دون إنترنت</span>
+                </span>
+              )}
+            </div>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-              {center?.name} · {circle?.name || 'بدون حلقة'} · المحفظ: {teacher?.full_name || 'غير محدد'} · {profileStudent.status}
+              {centerDisplayName} · {circleDisplayName} · المحفظ: {teacherDisplayName} · {profileStudent.status}
+              {cachedProfileEntry ? ` · آخر تحديث محلي: ${cachedProfileEntry.cached_at.replace('T', ' ').slice(11, 16)}` : ''}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 no-print">
+            <button
+              type="button"
+              onClick={handleCacheSingleProfile}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800"
+            >
+              <Database className="w-4 h-4 text-[#064E3B] dark:text-emerald-400" />
+              <span>تحديث التخزين المحلي للملف</span>
+            </button>
             <button
               type="button"
               onClick={() => openWhatsAppGuardian(profileStudent)}
@@ -346,6 +536,17 @@ export const StudentsModule: React.FC = () => {
               <MessageCircle className="w-4 h-4 text-emerald-600" />
               <span>مراسلة ولي الأمر</span>
             </button>
+            {canIssueCert && (
+              <button
+                type="button"
+                data-testid="student-profile-issue-certificate-btn"
+                onClick={() => openCertificateStudioForStudents([profileStudent.id])}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[#C5A059] bg-[#C5A059]/12 px-3.5 py-2 text-xs font-bold text-[#7C5A1E] dark:text-[#E5C785] hover:bg-[#C5A059]/20"
+              >
+                <Award className="w-4 h-4 text-[#C5A059]" />
+                <span>إصدار شهادة للطالب</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() =>
@@ -368,6 +569,17 @@ export const StudentsModule: React.FC = () => {
               <Printer className="w-4 h-4" />
               <span>تصدير PDF / طباعة</span>
             </button>
+            {canEdit && liveProfileStudent && (
+              <button
+                type="button"
+                data-testid="student-profile-delete-btn"
+                onClick={() => setDeleteTargets([liveProfileStudent])}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/30 px-3 py-2 text-xs font-semibold text-rose-600 dark:text-rose-400 hover:bg-rose-100 dark:hover:bg-rose-950/60"
+              >
+                <Trash2 className="w-4 h-4" />
+                <span>حذف الطالب</span>
+              </button>
+            )}
           </div>
         </div>
 
@@ -432,7 +644,19 @@ export const StudentsModule: React.FC = () => {
 
           {(activeTab === 'التسميع اليومي' || activeTab === 'الحفظ والمراجعة') && (
             <div className="space-y-4">
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 text-xs">
+                <div className="rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200/70 dark:border-emerald-900/60 p-3">
+                  <p className="text-slate-500">صفحات الحفظ اليوم</p>
+                  <p className="text-lg font-bold mt-1 text-[#064E3B] dark:text-emerald-400 tabular-nums">
+                    {formatPagesCount(stProgress.todayPagesMemorized)} ص
+                  </p>
+                </div>
+                <div className="rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200/70 dark:border-emerald-900/60 p-3">
+                  <p className="text-slate-500">إجمالي الصفحات المحفوظة</p>
+                  <p className="text-lg font-bold mt-1 tabular-nums">
+                    {formatPagesCount(stProgress.totalPagesMemorized)} ص
+                  </p>
+                </div>
                 <div className="rounded-xl bg-slate-50 dark:bg-slate-800 p-3">
                   <p className="text-slate-500">الآيات المحفوظة (دون تكرار)</p>
                   <p className="text-lg font-bold mt-1 tabular-nums">{stProgress.uniqueAyahsMemorized}</p>
@@ -451,16 +675,19 @@ export const StudentsModule: React.FC = () => {
                 </div>
               </div>
               <div className="divide-y divide-slate-100 dark:divide-slate-800">
-                {stRecitations.map((r) => (
+                {stRecitations.map((r) => {
+                  const pCount = getRecitationMemorizedPages(r);
+                  return (
                   <div key={r.id} className="py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
                     <span className="font-mono-num text-slate-500">{r.date}</span>
                     <span className="font-bold">
                       {getSurahByNumber(r.surah_number)?.nameAr} ({r.from_ayah} - {r.to_ayah})
                     </span>
-                    <span>{r.type}</span>
+                    <span>{r.type}{pCount > 0 ? ` · ${formatPagesCount(pCount)} صفحة` : ''}</span>
                     <span className="font-semibold text-[#064E3B] dark:text-emerald-400">{r.rating}</span>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}
@@ -486,17 +713,31 @@ export const StudentsModule: React.FC = () => {
           )}
 
           {activeTab === 'الشهادات' && (
-            <div className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
-              {stCerts.map((c) => (
-                <div key={c.id} className="py-3 flex items-center justify-between">
-                  <div>
-                    <p className="font-bold">{c.title}</p>
-                    <p className="text-slate-500 font-mono-num">{c.serial_number} · {c.issue_date}</p>
-                  </div>
-                  <span className="font-semibold">{c.grade || c.type}</span>
+            <div className="space-y-3 text-xs">
+              {canIssueCert && (
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => openCertificateStudioForStudents([profileStudent.id])}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-[#064E3B] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#053d2e]"
+                  >
+                    <Award className="w-4 h-4 text-[#C5A059]" />
+                    <span>إصدار شهادة جديدة لهذا الطالب</span>
+                  </button>
                 </div>
-              ))}
-              {stCerts.length === 0 && <p className="text-slate-500 py-4">لا توجد شهادات صادرة بعد</p>}
+              )}
+              <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                {stCerts.map((c) => (
+                  <div key={c.id} className="py-3 flex items-center justify-between">
+                    <div>
+                      <p className="font-bold">{c.title}</p>
+                      <p className="text-slate-500 font-mono-num">{c.serial_number} · {c.issue_date}</p>
+                    </div>
+                    <span className="font-semibold">{c.grade || c.type}</span>
+                  </div>
+                ))}
+                {stCerts.length === 0 && <p className="text-slate-500 py-4">لا توجد شهادات صادرة بعد</p>}
+              </div>
             </div>
           )}
 
@@ -580,6 +821,7 @@ export const StudentsModule: React.FC = () => {
             </div>
           )}
         </div>
+        {deleteConfirmModal}
       </div>
     );
   }
@@ -588,7 +830,7 @@ export const StudentsModule: React.FC = () => {
     <div className="space-y-5">
       <PageHeader
         title="إدارة الطلاب"
-        subtitle={`إجمالي الطلاب المطابقين: ${filteredStudents.length}`}
+        subtitle={`إجمالي الطلاب المطابقين: ${filteredStudents.length} · مخبأ للعرض دون إنترنت: ${cachedProfilesCount} ملف`}
         actions={
           <div className="flex flex-wrap items-center gap-2">
             <button
@@ -661,17 +903,42 @@ export const StudentsModule: React.FC = () => {
         </select>
       </div>
 
-      {selectedIds.length > 0 && canEdit && (
+      {selectedIds.length > 0 && (canEdit || canIssueCert) && (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#064E3B]/30 bg-emerald-50/60 dark:bg-emerald-950/30 px-4 py-2.5 text-xs">
           <span className="font-semibold">تم تحديد {selectedIds.length} طلاب</span>
-          <div className="flex gap-2">
-            <button
-              type="button"
-              onClick={handleBulkArchive}
-              className="rounded-lg bg-slate-800 text-white px-3 py-1.5 font-semibold"
-            >
-              أرشفة المحددين
-            </button>
+          <div className="flex flex-wrap gap-2">
+            {canIssueCert && (
+              <button
+                type="button"
+                onClick={() => openCertificateStudioForStudents(selectedIds)}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#064E3B] text-white px-3 py-1.5 font-semibold"
+              >
+                <Award className="w-3.5 h-3.5 text-[#C5A059]" />
+                <span>إصدار شهادات للمحددين ({selectedIds.length})</span>
+              </button>
+            )}
+            {canEdit && (
+              <>
+                <button
+                  type="button"
+                  onClick={handleBulkArchive}
+                  className="rounded-lg bg-slate-800 text-white px-3 py-1.5 font-semibold"
+                >
+                  أرشفة المحددين
+                </button>
+                <button
+                  type="button"
+                  data-testid="bulk-delete-students-btn"
+                  onClick={() =>
+                    setDeleteTargets(bundle.students.filter((st) => selectedIds.includes(st.id)))
+                  }
+                  className="inline-flex items-center gap-1 rounded-lg bg-rose-600 text-white px-3 py-1.5 font-semibold hover:bg-rose-700"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>حذف المحددين</span>
+                </button>
+              </>
+            )}
             <button
               type="button"
               onClick={() => setSelectedIds([])}
@@ -709,6 +976,7 @@ export const StudentsModule: React.FC = () => {
                   <th className="py-3 px-3 font-semibold">الطالب</th>
                   <th className="py-3 px-3 font-semibold">رقم الهوية</th>
                   <th className="py-3 px-3 font-semibold">الحلقة والمحفظ</th>
+                  <th className="py-3 px-3 font-semibold">صفحات الحفظ</th>
                   <th className="py-3 px-3 font-semibold">ولي الأمر</th>
                   <th className="py-3 px-3 font-semibold">الحالة</th>
                   <th className="py-3 px-3 font-semibold">الإجراءات</th>
@@ -719,6 +987,7 @@ export const StudentsModule: React.FC = () => {
                   const cir = bundle.circles.find((c) => c.id === s.circle_id);
                   const tch = bundle.teachers.find((t) => t.id === s.teacher_id);
                   const ctr = bundle.centers.find((c) => c.id === s.center_id);
+                  const stPages = aggregateMemorizedPages(bundle.recitations.filter((r) => r.student_id === s.id));
                   return (
                     <tr key={s.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
                       <td className="py-3 px-3">
@@ -744,6 +1013,14 @@ export const StudentsModule: React.FC = () => {
                       <td className="py-3 px-3 text-xs">
                         <p className="font-semibold text-slate-800 dark:text-slate-200">{cir?.name || 'غير مسكن'}</p>
                         <p className="text-slate-500">{tch?.full_name || '—'}</p>
+                      </td>
+                      <td className="py-3 px-3 font-mono-num text-xs">
+                        <p className="font-bold text-[#064E3B] dark:text-emerald-400">
+                          اليوم {formatPagesCount(stPages.todayPages)} ص
+                        </p>
+                        <p className="text-slate-500">
+                          الإجمالي {formatPagesCount(stPages.totalPages)} ص
+                        </p>
                       </td>
                       <td className="py-3 px-3 text-xs">
                         <p>{s.guardian_name || '—'}</p>
@@ -815,6 +1092,16 @@ export const StudentsModule: React.FC = () => {
                                   <Archive className="w-4 h-4" />
                                 )}
                               </button>
+                              <button
+                                type="button"
+                                data-testid={`delete-student-${s.id}`}
+                                onClick={() => setDeleteTargets([s])}
+                                className="p-2 rounded-lg text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30"
+                                title="حذف الطالب"
+                                aria-label="حذف الطالب"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
                             </>
                           )}
                           <button
@@ -876,9 +1163,10 @@ export const StudentsModule: React.FC = () => {
               <label className="block text-xs font-semibold mb-1">المركز *</label>
               <select
                 required
+                disabled={isTeacherRole && Boolean(user?.center_id)}
                 value={form.center_id}
                 onChange={(e) => setForm({ ...form, center_id: e.target.value, teacher_id: '', circle_id: '' })}
-                className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2 text-sm"
+                className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2 text-sm disabled:opacity-75"
               >
                 {bundle.centers.map((c) => (
                   <option key={c.id} value={c.id}>
@@ -890,6 +1178,7 @@ export const StudentsModule: React.FC = () => {
             <div>
               <label className="block text-xs font-semibold mb-1">المحفظ (تصفية تلقائية للحلقات)</label>
               <select
+                disabled={isTeacherRole && Boolean(ownTeacherEntityId)}
                 value={form.teacher_id}
                 onChange={(e) => {
                   const tchId = e.target.value;
@@ -898,9 +1187,9 @@ export const StudentsModule: React.FC = () => {
                   );
                   setForm({ ...form, teacher_id: tchId, circle_id: firstMatch?.id || '' });
                 }}
-                className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2 text-sm"
+                className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2 text-sm disabled:opacity-75"
               >
-                <option value="">اختر المحفظ</option>
+                {!isTeacherRole && <option value="">اختر المحفظ</option>}
                 {availableTeachers.map((t) => (
                   <option key={t.id} value={t.id}>
                     {t.full_name}
@@ -1018,14 +1307,18 @@ export const StudentsModule: React.FC = () => {
                 className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2 text-sm"
               />
             </div>
-            <div>
-              <label className="block text-xs font-semibold mb-1">كلمة مرور مؤقتة لحساب الطالب (اختياري)</label>
+            <div className={!isOnline || isLocalOfflineSession ? 'opacity-50' : ''}>
+              <label className="block text-xs font-semibold mb-1">
+                كلمة مرور مؤقتة لحساب الطالب (اختياري)
+                {(!isOnline || isLocalOfflineSession) && ' — يتطلب اتصالًا بالخادم'}
+              </label>
               <input
                 type="password"
+                disabled={!isOnline || isLocalOfflineSession}
                 value={form.temp_password}
                 onChange={(e) => setForm({ ...form, temp_password: e.target.value })}
-                placeholder="6 أحرف+ لتفعيل الدخول"
-                className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2 text-sm"
+                placeholder={!isOnline || isLocalOfflineSession ? 'متاح عند الاتصال بالخادم فقط' : '6 أحرف+ لتفعيل الدخول'}
+                className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2 text-sm disabled:cursor-not-allowed"
               />
             </div>
           </div>
@@ -1122,6 +1415,8 @@ export const StudentsModule: React.FC = () => {
           </button>
         </form>
       </Modal>
+
+      {deleteConfirmModal}
     </div>
   );
 };

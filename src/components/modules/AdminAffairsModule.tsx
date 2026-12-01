@@ -1,8 +1,8 @@
 import React, { useState } from 'react';
-import { ArrowLeft, CheckSquare, ClipboardList, FileText, FolderKanban, Plus, Users } from 'lucide-react';
+import { ArrowLeft, CheckSquare, ClipboardList, FileText, FolderKanban, Plus, Trash2, Users } from 'lucide-react';
 import { useItqan } from '../../context/ItqanContext.tsx';
 import type { AdminTask } from '../../types/itqan.ts';
-import { Modal, PageHeader } from '../ui/CommonUI.tsx';
+import { ConfirmDeleteModal, Modal, PageHeader } from '../ui/CommonUI.tsx';
 
 type AffairTab = 'tasks' | 'meetings' | 'decisions' | 'visits' | 'plans';
 const TASK_COLUMNS: AdminTask['status'][] = ['جديدة', 'قيد التنفيذ', 'مراجعة', 'مكتملة'];
@@ -11,6 +11,13 @@ export const AdminAffairsModule: React.FC = () => {
   const { user, bundle, selectedCenterFilter, mutateRecord, hasPermission, notifyToast } = useItqan();
   const canManage = hasPermission('manage_admin_affairs');
   const [tab, setTab] = useState<AffairTab>('tasks');
+  const [confirmDeleteAffair, setConfirmDeleteAffair] = useState<{
+    table: 'tasks' | 'meetings' | 'decisions' | 'supervisory_visits' | 'admin_plans';
+    title: string;
+    name: string;
+    record: Record<string, unknown>;
+  } | null>(null);
+  const [deletingAffair, setDeletingAffair] = useState(false);
 
   const [taskModal, setTaskModal] = useState(false);
   const [taskForm, setTaskForm] = useState({
@@ -171,7 +178,27 @@ export const AdminAffairsModule: React.FC = () => {
                     >
                       <div className="flex items-start justify-between gap-2">
                         <h4 className="text-xs font-bold text-slate-900 dark:text-white">{t.title}</h4>
-                        <span className="text-[10px] font-semibold text-amber-600 shrink-0">{t.priority}</span>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <span className="text-[10px] font-semibold text-amber-600">{t.priority}</span>
+                          {canManage && (
+                            <button
+                              type="button"
+                              data-testid={`delete-task-${t.id}`}
+                              onClick={() =>
+                                setConfirmDeleteAffair({
+                                  table: 'tasks',
+                                  title: 'تأكيد حذف المهمة',
+                                  name: t.title,
+                                  record: t as unknown as Record<string, unknown>,
+                                })
+                              }
+                              className="p-1 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30"
+                              title="حذف المهمة"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
                       </div>
                       <p className="text-[11px] text-slate-500 line-clamp-2">{t.description}</p>
                       <p className="text-[11px] text-slate-600 dark:text-slate-300">
@@ -206,9 +233,29 @@ export const AdminAffairsModule: React.FC = () => {
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           {meetings.map((m) => (
             <div key={m.id} className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-2 text-xs">
-              <div className="flex justify-between">
+              <div className="flex justify-between items-start gap-2">
                 <h3 className="text-sm font-bold text-slate-900 dark:text-white">{m.title}</h3>
-                <span className="font-mono-num text-slate-500">{m.date}</span>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <span className="font-mono-num text-slate-500">{m.date}</span>
+                  {canManage && (
+                    <button
+                      type="button"
+                      data-testid={`delete-meeting-${m.id}`}
+                      onClick={() =>
+                        setConfirmDeleteAffair({
+                          table: 'meetings',
+                          title: 'تأكيد حذف محضر الاجتماع',
+                          name: m.title,
+                          record: m as unknown as Record<string, unknown>,
+                        })
+                      }
+                      className="p-1 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30"
+                      title="حذف الاجتماع"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
               </div>
               <p className="text-slate-500">المكان: {m.location} · المسؤول: {m.responsible}</p>
               <p><strong>الحضور:</strong> {m.attendees}</p>
@@ -225,11 +272,31 @@ export const AdminAffairsModule: React.FC = () => {
         <div className="space-y-3">
           {decisions.map((d) => (
             <div key={d.id} className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 text-xs space-y-2">
-              <div className="flex flex-wrap justify-between gap-2">
+              <div className="flex flex-wrap justify-between items-start gap-2">
                 <h3 className="text-sm font-bold text-slate-900 dark:text-white">
                   {d.decision_number} — {d.title}
                 </h3>
-                <span className="font-semibold text-[#064E3B] dark:text-emerald-400">{d.execution_status}</span>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <span className="font-semibold text-[#064E3B] dark:text-emerald-400">{d.execution_status}</span>
+                  {canManage && (user?.role === 'super_admin' || d.center_id === user?.center_id) && (
+                    <button
+                      type="button"
+                      data-testid={`delete-decision-${d.id}`}
+                      onClick={() =>
+                        setConfirmDeleteAffair({
+                          table: 'decisions',
+                          title: 'تأكيد حذف القرار الإداري',
+                          name: d.title,
+                          record: d as unknown as Record<string, unknown>,
+                        })
+                      }
+                      className="p-1 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30"
+                      title="حذف القرار"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
               </div>
               <p className="text-slate-600 dark:text-slate-300 leading-relaxed">{d.content}</p>
               <p className="text-slate-500">
@@ -248,11 +315,31 @@ export const AdminAffairsModule: React.FC = () => {
             const tch = bundle.teachers.find((t) => t.id === v.teacher_id);
             return (
               <div key={v.id} className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 text-xs space-y-2">
-                <div className="flex justify-between">
+                <div className="flex justify-between items-start gap-2">
                   <h3 className="text-sm font-bold text-slate-900 dark:text-white">
                     زيارة {cir?.name || 'حلقة'} — {tch?.full_name || ''}
                   </h3>
-                  <span className="font-mono-num text-slate-500">{v.date}</span>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <span className="font-mono-num text-slate-500">{v.date}</span>
+                    {canManage && (
+                      <button
+                        type="button"
+                        data-testid={`delete-visit-${v.id}`}
+                        onClick={() =>
+                          setConfirmDeleteAffair({
+                            table: 'supervisory_visits',
+                            title: 'تأكيد حذف الزيارة الإشرافية',
+                            name: `زيارة ${cir?.name || 'حلقة'} (${v.date})`,
+                            record: v as unknown as Record<string, unknown>,
+                          })
+                        }
+                        className="p-1 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30"
+                        title="حذف الزيارة"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
                 </div>
                 <p className="text-slate-500">المشرف: {v.supervisor_name}</p>
                 <p><strong>الأهداف:</strong> {v.objectives}</p>
@@ -270,9 +357,29 @@ export const AdminAffairsModule: React.FC = () => {
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           {adminPlans.map((p) => (
             <div key={p.id} className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 text-xs space-y-2.5">
-              <div className="flex justify-between">
+              <div className="flex justify-between items-start gap-2">
                 <h3 className="text-sm font-bold text-slate-900 dark:text-white">{p.title}</h3>
-                <span className="font-semibold text-[#C5A059]">{p.period}</span>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <span className="font-semibold text-[#C5A059]">{p.period}</span>
+                  {canManage && (
+                    <button
+                      type="button"
+                      data-testid={`delete-admin-plan-${p.id}`}
+                      onClick={() =>
+                        setConfirmDeleteAffair({
+                          table: 'admin_plans',
+                          title: 'تأكيد حذف الخطة الإدارية',
+                          name: p.title,
+                          record: p as unknown as Record<string, unknown>,
+                        })
+                      }
+                      className="p-1 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30"
+                      title="حذف الخطة"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
               </div>
               <p><strong>الأهداف:</strong> {p.objectives}</p>
               <p><strong>مؤشرات الأداء:</strong> {p.kpis}</p>
@@ -573,6 +680,27 @@ export const AdminAffairsModule: React.FC = () => {
           </button>
         </form>
       </Modal>
+
+      <ConfirmDeleteModal
+        open={!!confirmDeleteAffair}
+        onClose={() => setConfirmDeleteAffair(null)}
+        onConfirm={async () => {
+          if (!confirmDeleteAffair) return;
+          setDeletingAffair(true);
+          try {
+            await mutateRecord(confirmDeleteAffair.table, 'delete', confirmDeleteAffair.record);
+            notifyToast(`تم حذف «${confirmDeleteAffair.name}» بنجاح`, 'info');
+            setConfirmDeleteAffair(null);
+          } finally {
+            setDeletingAffair(false);
+          }
+        }}
+        title={confirmDeleteAffair?.title || 'تأكيد الحذف'}
+        itemName={confirmDeleteAffair?.name}
+        description="سيتم حذف هذا السجل نهائيًا من السجلات الإدارية والمزامنة."
+        busy={deletingAffair}
+        confirmTestId="confirm-delete-affair-btn"
+      />
     </div>
   );
 };

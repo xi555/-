@@ -1,5 +1,6 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Award,
   BarChart3,
   Bell,
@@ -29,6 +30,7 @@ import {
   Sparkles,
   Sun,
   Target,
+  Trash2,
   Upload,
   UserCheck,
   Users,
@@ -36,6 +38,7 @@ import {
   X,
 } from 'lucide-react';
 import { useItqan, type NavSectionId } from '../../context/ItqanContext.tsx';
+import { SYNC_TABLE_LABELS } from '../../services/SyncManager.ts';
 import { arabicIncludes } from '../../utils/arabic.ts';
 import { BrandMark, Modal, PWAInstallButton } from '../ui/CommonUI.tsx';
 
@@ -44,6 +47,7 @@ interface NavItem {
   label: string;
   icon: React.ReactNode;
   visible: boolean;
+  requiresServer?: boolean;
 }
 
 export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -52,9 +56,18 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
     bundle,
     isOnline,
     isSyncing,
+    isPolling,
+    isLocalOfflineSession,
+    lastSyncAt,
+    lastSyncError,
+    lastSyncStatus,
+    pendingCount,
     pendingMutations,
+    syncHistory,
+    syncConflicts,
     activeSection,
     setActiveSection,
+    openSettingsTab,
     selectedCenterFilter,
     setSelectedCenterFilter,
     darkMode,
@@ -64,6 +77,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
     unlockApp,
     appLockPin,
     syncNow,
+    discardPendingMutation,
     logout,
     mutateRecord,
     setActiveStudentIdForProfile,
@@ -75,6 +89,8 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [notifOpen, setNotifOpen] = useState(false);
+  const [syncPopoverOpen, setSyncPopoverOpen] = useState(false);
+  const syncPopoverRef = useRef<HTMLDivElement | null>(null);
   const [pinInput, setPinInput] = useState('');
   const [pinError, setPinError] = useState(false);
 
@@ -88,10 +104,20 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
         setSearchOpen(false);
         setNotifOpen(false);
         setMobileMoreOpen(false);
+        setSyncPopoverOpen(false);
+      }
+    };
+    const onClickOutside = (e: MouseEvent) => {
+      if (syncPopoverRef.current && !syncPopoverRef.current.contains(e.target as Node)) {
+        setSyncPopoverOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    document.addEventListener('mousedown', onClickOutside);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('mousedown', onClickOutside);
+    };
   }, []);
 
   const role = user?.role || 'student';
@@ -99,11 +125,13 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
   const isAdmin = role === 'admin';
   const isTeacher = role === 'teacher';
 
+  const isOfflineMode = !isOnline || isLocalOfflineSession;
+
   const navItems: NavItem[] = useMemo(
     () => [
       { id: 'dashboard', label: 'لوحة القيادة', icon: <LayoutDashboard className="w-4 h-4" />, visible: true },
       { id: 'centers', label: 'المراكز', icon: <Building2 className="w-4 h-4" />, visible: isSuper },
-      { id: 'admins', label: 'الإداريون والصلاحيات', icon: <Shield className="w-4 h-4" />, visible: isSuper },
+      { id: 'admins', label: 'الإداريون والصلاحيات', icon: <Shield className="w-4 h-4" />, visible: isSuper, requiresServer: true },
       { id: 'students', label: 'الطلاب', icon: <Users className="w-4 h-4" />, visible: isSuper || isAdmin || isTeacher },
       { id: 'teachers', label: 'المحفظون', icon: <UserCheck className="w-4 h-4" />, visible: isSuper || isAdmin },
       { id: 'circles', label: 'الحلقات', icon: <BookOpen className="w-4 h-4" />, visible: isSuper || isAdmin || isTeacher },
@@ -308,6 +336,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
         <nav className="flex-1 overflow-y-auto p-2.5 space-y-1">
           {visibleNav.map((item) => {
             const active = activeSection === item.id;
+            const dimmed = isOfflineMode && Boolean(item.requiresServer);
             return (
               <button
                 key={item.id}
@@ -316,15 +345,28 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                   setActiveSection(item.id);
                   setActiveStudentIdForProfile(null);
                 }}
-                title={sidebarCollapsed ? item.label : undefined}
-                className={`w-full flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium transition-colors whitespace-nowrap ${
+                title={
+                  dimmed
+                    ? `${item.label} — إنشاء الحسابات وتعديل الصلاحيات يتطلب اتصالًا بالخادم`
+                    : sidebarCollapsed
+                    ? item.label
+                    : undefined
+                }
+                className={`w-full flex items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-sm font-medium transition-colors whitespace-nowrap ${
                   active
                     ? 'bg-[#064E3B] text-white'
                     : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/80'
-                }`}
+                } ${dimmed && !active ? 'opacity-50' : ''}`}
               >
-                <span className="shrink-0">{item.icon}</span>
-                {!sidebarCollapsed && <span className="truncate">{item.label}</span>}
+                <span className="flex items-center gap-3 min-w-0">
+                  <span className="shrink-0">{item.icon}</span>
+                  {!sidebarCollapsed && <span className="truncate">{item.label}</span>}
+                </span>
+                {!sidebarCollapsed && dimmed && (
+                  <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 shrink-0">
+                    خادم
+                  </span>
+                )}
               </button>
             );
           })}
@@ -411,37 +453,243 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
 
             <PWAInstallButton compact />
 
-            {/* Real Sync & Connectivity Status */}
-            <button
-              type="button"
-              onClick={syncNow}
-              disabled={!isOnline || isSyncing}
-              title={
-                isOnline
-                  ? pendingMutations.length > 0
-                    ? `مزامنة ${pendingMutations.length} تعديلات معلقة`
-                    : 'متصل ومتزامن'
-                  : 'وضع عدم الاتصال — يتم الحفظ محليًا'
-              }
-              className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-colors min-h-[38px] ${
-                isOnline
-                  ? 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
-                  : 'border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300'
-              }`}
-            >
-              {isOnline ? (
-                <RefreshCw className={`w-3.5 h-3.5 text-emerald-600 ${isSyncing ? 'animate-spin' : ''}`} />
-              ) : (
-                <CloudOff className="w-3.5 h-3.5" />
+            {/* Real Sync & Connectivity Status Indicator (SyncManager) */}
+            <div className="relative" ref={syncPopoverRef}>
+              {(() => {
+                const hasSyncFailure =
+                  isOnline &&
+                  !isSyncing &&
+                  (lastSyncStatus === 'failed' || syncConflicts.length > 0 || Boolean(lastSyncError));
+                const statusLabel = !isOnline
+                  ? 'غير متصل بالإنترنت'
+                  : isSyncing
+                  ? 'جاري المزامنة...'
+                  : hasSyncFailure
+                  ? 'فشلت المزامنة'
+                  : pendingCount > 0
+                  ? 'توجد بيانات بانتظار المزامنة'
+                  : lastSyncStatus === 'success'
+                  ? 'تمت المزامنة بنجاح'
+                  : 'متصل بالإنترنت';
+
+                return (
+                  <button
+                    type="button"
+                    onClick={() => setSyncPopoverOpen((open) => !open)}
+                    aria-expanded={syncPopoverOpen}
+                    aria-label={`${statusLabel} — ${pendingCount} عناصر قيد الانتظار`}
+                    data-testid="sync-status-indicator"
+                    title={`${statusLabel} · ${pendingCount} عمليات معلقة`}
+                    className={`inline-flex items-center gap-2 rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-colors min-h-[38px] ${
+                      !isOnline || hasSyncFailure
+                        ? 'border-rose-300 dark:border-rose-800/80 bg-rose-50 dark:bg-rose-950/30 text-rose-800 dark:text-rose-200'
+                        : isSyncing
+                        ? 'border-sky-300 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/30 text-sky-800 dark:text-sky-200'
+                        : pendingCount > 0
+                        ? 'border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-200'
+                        : 'border-emerald-200 dark:border-emerald-800/70 bg-emerald-50/70 dark:bg-emerald-950/25 text-emerald-800 dark:text-emerald-200 hover:bg-emerald-50 dark:hover:bg-emerald-950/40'
+                    }`}
+                  >
+                    <span
+                      className={`w-2 h-2 rounded-full shrink-0 ${
+                        !isOnline || hasSyncFailure
+                          ? 'bg-rose-500'
+                          : isSyncing
+                          ? 'bg-sky-500 animate-pulse'
+                          : pendingCount > 0
+                          ? 'bg-amber-500'
+                          : 'bg-emerald-500'
+                      }`}
+                    />
+                    {isSyncing ? (
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin text-sky-600 dark:text-sky-400 shrink-0" />
+                    ) : !isOnline ? (
+                      <CloudOff className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400 shrink-0" />
+                    ) : hasSyncFailure ? (
+                      <AlertTriangle className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400 shrink-0" />
+                    ) : (
+                      <Wifi className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                    )}
+                    <span className="hidden sm:inline whitespace-nowrap">{statusLabel}</span>
+                    <span
+                      data-testid="sync-pending-count"
+                      className={`inline-flex items-center justify-center min-w-[20px] h-5 px-1.5 rounded-md text-[11px] font-bold font-mono-num tabular-nums ${
+                        pendingCount > 0
+                          ? 'bg-amber-600 text-white'
+                          : 'bg-white/80 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
+                      }`}
+                    >
+                      {pendingCount}
+                    </span>
+                  </button>
+                );
+              })()}
+
+              {syncPopoverOpen && (
+                <div className="absolute left-0 mt-2 w-80 sm:w-96 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl z-50 p-4 space-y-3 text-right">
+                  <div className="flex items-start justify-between gap-2 pb-2.5 border-b border-slate-100 dark:border-slate-800">
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`w-2.5 h-2.5 rounded-full ${
+                            isOnline ? 'bg-emerald-500' : 'bg-rose-500'
+                          }`}
+                        />
+                        <h4 className="text-xs font-bold text-slate-900 dark:text-white">
+                          {isOnline ? 'متصل بالإنترنت' : 'غير متصل بالإنترنت (وضع التخزين المحلي)'}
+                        </h4>
+                      </div>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">
+                        {isOnline
+                          ? 'تتم مزامنة التعديلات المعلقة فقط تلقائيًا مع التحقق من الإصدار لمنع التعارض.'
+                          : isPolling
+                          ? 'يُحفظ كل تعديل في IndexedDB مع فحص تلقائي متكرر لاكتشاف عودة الاتصال ومزامنة المعلق فورًا.'
+                          : 'يتم حفظ جميع التعديلات في IndexedDB وتُرسل تلقائيًا فور عودة الاتصال.'}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setSyncPopoverOpen(false)}
+                      className="p-1 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                      aria-label="إغلاق"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2 text-xs">
+                    <div className="rounded-xl bg-slate-50 dark:bg-slate-800/70 p-2.5">
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">عناصر قيد الانتظار</p>
+                      <p className="text-sm font-bold text-slate-900 dark:text-white font-mono-num tabular-nums mt-0.5">
+                        {pendingCount}
+                      </p>
+                    </div>
+                    <div className="rounded-xl bg-slate-50 dark:bg-slate-800/70 p-2.5">
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">آخر مزامنة</p>
+                      <p className="text-[11px] font-semibold text-slate-900 dark:text-white font-mono-num mt-1 truncate">
+                        {lastSyncAt ? lastSyncAt.replace('T', ' ').slice(0, 16) : 'لم تتم بعد'}
+                      </p>
+                    </div>
+                  </div>
+
+                  {lastSyncError && (
+                    <div className="rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 p-2.5 flex items-start gap-2 text-[11px] text-amber-800 dark:text-amber-300">
+                      <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                      <span>{lastSyncError}</span>
+                    </div>
+                  )}
+
+                  {syncConflicts.length > 0 && (
+                    <div className="rounded-xl border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/30 p-2.5 text-[11px] text-rose-800 dark:text-rose-300 space-y-1">
+                      <p className="font-bold">تعارضات تحتاج مراجعة ({syncConflicts.length})</p>
+                      {syncConflicts.slice(0, 3).map((c) => (
+                        <p key={c.mutationId} className="truncate">
+                          {SYNC_TABLE_LABELS[c.table] || c.table}: {c.reason}
+                        </p>
+                      ))}
+                    </div>
+                  )}
+
+                  {pendingMutations.length > 0 ? (
+                    <div className="space-y-1.5 max-h-44 overflow-y-auto">
+                      <p className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                        طابور المزامنة المحلي (IndexedDB)
+                      </p>
+                      {pendingMutations.slice(0, 6).map((m) => {
+                        const label = SYNC_TABLE_LABELS[m.table] || m.table;
+                        const itemTitle =
+                          String(
+                            m.record.full_name ||
+                              m.record.name ||
+                              m.record.title ||
+                              m.record.date ||
+                              m.record.id ||
+                              ''
+                          ) || 'سجل';
+                        return (
+                          <div
+                            key={m.id}
+                            className="flex items-center justify-between gap-2 rounded-xl border border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 px-2.5 py-2 text-[11px]"
+                          >
+                            <div className="min-w-0">
+                              <p className="font-semibold text-slate-800 dark:text-slate-200 truncate">
+                                {m.op === 'delete' ? 'حذف' : 'حفظ'} · {label} — {itemTitle}
+                              </p>
+                              <p className="text-[10px] text-slate-500 font-mono-num truncate">
+                                {m.created_at.replace('T', ' ').slice(11, 19)}
+                                {m.attempts > 0 ? ` · محاولات: ${m.attempts}` : ''}
+                                {m.last_error ? ` · ${m.last_error}` : ''}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => discardPendingMutation(m.id)}
+                              className="p-1 rounded-lg text-slate-400 hover:text-rose-600 shrink-0"
+                              title="حذف من طابور الانتظار"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                      {pendingMutations.length > 6 && (
+                        <p className="text-[11px] text-center text-slate-400">
+                          وعدد {pendingMutations.length - 6} عناصر أخرى...
+                        </p>
+                      )}
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-center text-slate-500 dark:text-slate-400 py-2">
+                      لا توجد تعديلات معلقة حاليًا — جميع البيانات محفوظة ومتزامنة.
+                    </p>
+                  )}
+
+                  <div className="flex items-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => syncNow()}
+                      disabled={!isOnline || isSyncing || isLocalOfflineSession}
+                      title={isOfflineMode ? 'يتطلب اتصالًا بالخادم' : undefined}
+                      className={`flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#064E3B] py-2 text-xs font-semibold text-white hover:bg-[#053d2e] disabled:opacity-45 ${
+                        isOfflineMode ? 'cursor-not-allowed' : ''
+                      }`}
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
+                      <span>{isSyncing ? 'جاري المزامنة...' : 'مزامنة الآن'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSyncPopoverOpen(false);
+                        setActiveSection('sync_backup');
+                      }}
+                      className="rounded-xl border border-slate-200 dark:border-slate-700 px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                    >
+                      إدارة المزامنة
+                    </button>
+                  </div>
+                  {syncHistory.length > 0 && (
+                    <div className="pt-2 border-t border-slate-100 dark:border-slate-800 text-[11px] flex items-center justify-between text-slate-500">
+                      <span>
+                        سجل العمليات: {syncHistory.filter((h) => h.status === 'تمت المزامنة').length} تمت ·{' '}
+                        {syncHistory.filter((h) => h.status === 'قيد الانتظار').length} معلقة ·{' '}
+                        {syncHistory.filter((h) => h.status === 'فشلت').length} فشلت
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSyncPopoverOpen(false);
+                          openSettingsTab('sync_status');
+                        }}
+                        className="font-semibold text-[#064E3B] dark:text-emerald-400 hover:underline"
+                      >
+                        التفاصيل
+                      </button>
+                    </div>
+                  )}
+                </div>
               )}
-              <span className="hidden sm:inline tabular-nums">
-                {!isOnline
-                  ? 'دون إنترنت'
-                  : pendingMutations.length > 0
-                  ? `مزامنة (${pendingMutations.length})`
-                  : 'متزامن'}
-              </span>
-            </button>
+            </div>
 
             <button
               type="button"
@@ -478,6 +726,42 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
             )}
           </div>
         </header>
+
+        {/* Persistent Offline Mode Indicator Banner */}
+        {isOfflineMode && (
+          <div
+            data-testid="offline-mode-banner"
+            className="border-b border-amber-300 dark:border-amber-800/80 bg-amber-50 dark:bg-amber-950/50 px-4 sm:px-6 py-2.5 text-xs text-amber-950 dark:text-amber-100 no-print"
+          >
+            <div className="max-w-[1440px] mx-auto flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span className="inline-flex items-center justify-center w-6 h-6 rounded-lg bg-amber-600 text-white shrink-0">
+                  <CloudOff className="w-3.5 h-3.5" />
+                </span>
+                <div className="min-w-0">
+                  <span className="font-bold">
+                    {isLocalOfflineSession
+                      ? 'وضع العمل دون إنترنت — مساحة محلية مستقلة (Offline Mode)'
+                      : 'وضع عدم الاتصال (Offline Mode)'}
+                  </span>
+                  <span className="hidden sm:inline text-amber-800 dark:text-amber-300 mr-2">
+                    · جميع بيانات الحضور والتسميع والطلاب محفوظة في IndexedDB ({pendingCount} قيد الانتظار). العمليات المعتمدة على الخادم مخففة مؤقتًا.
+                  </span>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => openSettingsTab('sync_status')}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-amber-400 dark:border-amber-700 bg-white/80 dark:bg-slate-900/80 px-2.5 py-1 text-[11px] font-bold text-amber-900 dark:text-amber-200 hover:bg-white dark:hover:bg-slate-800"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  <span>حالة المزامنة</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* Scrollable Page Viewport */}
         <main className="flex-1 p-4 sm:p-6 lg:p-8 pb-24 lg:pb-8 max-w-[1440px] w-full mx-auto">
@@ -562,24 +846,32 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
               </button>
             </div>
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-              {visibleNav.map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => {
-                    setActiveSection(item.id);
-                    setMobileMoreOpen(false);
-                  }}
-                  className={`flex items-center gap-2.5 rounded-xl border p-3 text-xs font-medium text-right min-h-[48px] ${
-                    activeSection === item.id
-                      ? 'border-[#064E3B] bg-[#064E3B]/10 text-[#064E3B] dark:text-emerald-300'
-                      : 'border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300'
-                  }`}
-                >
-                  {item.icon}
-                  <span className="truncate">{item.label}</span>
-                </button>
-              ))}
+              {visibleNav.map((item) => {
+                const dimmed = isOfflineMode && Boolean(item.requiresServer);
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      setActiveSection(item.id);
+                      setMobileMoreOpen(false);
+                    }}
+                    className={`flex items-center justify-between gap-2 rounded-xl border p-3 text-xs font-medium text-right min-h-[48px] ${
+                      activeSection === item.id
+                        ? 'border-[#064E3B] bg-[#064E3B]/10 text-[#064E3B] dark:text-emerald-300'
+                        : 'border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300'
+                    } ${dimmed ? 'opacity-50' : ''}`}
+                  >
+                    <span className="flex items-center gap-2 min-w-0">
+                      {item.icon}
+                      <span className="truncate">{item.label}</span>
+                    </span>
+                    {dimmed && (
+                      <span className="text-[10px] text-slate-400 shrink-0">خادم</span>
+                    )}
+                  </button>
+                );
+              })}
             </div>
           </div>
         </div>

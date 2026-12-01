@@ -127,6 +127,126 @@ export const QURAN_SURAHS: QuranSurah[] = [
   { number: 114, nameAr: 'الناس', nameEn: 'An-Nas', ayahCount: 6, juzStart: 30, juzEnd: 30, revelationType: 'مكية' },
 ];
 
+export const TOTAL_MUSHAF_PAGES = 604;
+
+export const SURAH_MUSHAF_PAGES: Record<number, [number, number]> = {
+  1: [1, 1], 2: [2, 49], 3: [50, 76], 4: [77, 106], 5: [106, 127], 6: [128, 150], 7: [151, 176], 8: [177, 186],
+  9: [187, 207], 10: [208, 221], 11: [221, 235], 12: [235, 248], 13: [249, 255], 14: [255, 261], 15: [262, 267], 16: [267, 281],
+  17: [282, 293], 18: [293, 304], 19: [305, 312], 20: [312, 321], 21: [322, 331], 22: [332, 341], 23: [342, 349], 24: [350, 359],
+  25: [359, 366], 26: [367, 376], 27: [377, 385], 28: [385, 396], 29: [396, 404], 30: [404, 410], 31: [411, 414], 32: [415, 417],
+  33: [418, 427], 34: [428, 434], 35: [434, 440], 36: [440, 445], 37: [446, 452], 38: [453, 458], 39: [458, 467], 40: [467, 476],
+  41: [477, 482], 42: [483, 489], 43: [489, 495], 44: [496, 498], 45: [499, 502], 46: [502, 506], 47: [507, 510], 50: [518, 520],
+  48: [511, 515], 49: [515, 517], 51: [520, 523], 52: [523, 525], 53: [526, 528], 54: [528, 531], 55: [531, 534], 56: [534, 537],
+  57: [537, 541], 58: [542, 545], 59: [545, 548], 60: [549, 551], 61: [551, 552], 62: [553, 554], 63: [554, 555], 64: [556, 557],
+  65: [558, 559], 66: [560, 561], 67: [562, 564], 68: [564, 566], 69: [566, 568], 70: [568, 570], 71: [570, 571], 72: [572, 573],
+  73: [574, 575], 74: [575, 577], 75: [577, 578], 76: [578, 580], 77: [580, 581], 78: [582, 583], 79: [583, 584], 80: [585, 585],
+  81: [586, 586], 82: [587, 587], 83: [587, 589], 84: [589, 589], 85: [590, 590], 86: [591, 591], 87: [591, 592], 88: [592, 592],
+  89: [593, 594], 90: [594, 594], 91: [595, 595], 92: [595, 596], 93: [596, 596], 94: [596, 596], 95: [597, 597], 96: [597, 597],
+  97: [598, 598], 98: [598, 599], 99: [599, 599], 100: [599, 600], 101: [600, 600], 102: [600, 600], 103: [601, 601], 104: [601, 601],
+  105: [601, 601], 106: [602, 602], 107: [602, 602], 108: [602, 602], 109: [603, 603], 110: [603, 603], 111: [603, 603], 112: [604, 604],
+  113: [604, 604], 114: [604, 604],
+};
+
+export function getEffectiveSurahPages(surahNumber: number): number {
+  const range = SURAH_MUSHAF_PAGES[surahNumber];
+  if (!range) return 1;
+  const [start, end] = range;
+  if (start === end) {
+    let samePageCount = 0;
+    for (let n = 1; n <= 114; n++) {
+      const r = SURAH_MUSHAF_PAGES[n];
+      if (r && r[0] === start && r[1] === start) {
+        samePageCount++;
+      } else if (r && (r[0] === start || r[1] === start)) {
+        samePageCount += 0.5;
+      }
+    }
+    return Math.max(0.25, 1 / Math.max(1, samePageCount));
+  }
+  const prev = SURAH_MUSHAF_PAGES[surahNumber - 1];
+  const next = SURAH_MUSHAF_PAGES[surahNumber + 1];
+  const startShared = prev && prev[1] === start ? 0.5 : 1;
+  const endShared = next && next[0] === end ? 0.5 : 1;
+  const middle = Math.max(0, end - start - 1);
+  return startShared + middle + endShared;
+}
+
+export function calculateRecitationPages(surahNumber: number, fromAyah: number, toAyah: number): number {
+  const surah = getSurahByNumber(surahNumber);
+  if (!surah) return 0;
+  const from = Math.max(1, Math.min(surah.ayahCount, Number(fromAyah) || 1));
+  const to = Math.max(from, Math.min(surah.ayahCount, Number(toAyah) || from));
+  const ayahSpan = to - from + 1;
+  const ratio = ayahSpan / Math.max(1, surah.ayahCount);
+  const rawPages = ratio * getEffectiveSurahPages(surahNumber);
+  return Math.max(0.1, Number(rawPages.toFixed(2)));
+}
+
+export function getRecitationMemorizedPages(rec: {
+  surah_number: number;
+  from_ayah: number;
+  to_ayah: number;
+  type: string;
+  rating: string;
+  pages_count?: number;
+}): number {
+  if (rec.type !== 'حفظ جديد' || rec.rating === 'لم يسمّع') return 0;
+  if (typeof rec.pages_count === 'number' && Number.isFinite(rec.pages_count) && rec.pages_count > 0) {
+    return Number(rec.pages_count.toFixed(2));
+  }
+  return calculateRecitationPages(rec.surah_number, rec.from_ayah, rec.to_ayah);
+}
+
+export function formatPagesCount(pages: number): string {
+  if (!Number.isFinite(pages) || pages <= 0) return '0';
+  const rounded = Number(pages.toFixed(1));
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+}
+
+export function aggregateMemorizedPages(
+  recitations: Array<{
+    surah_number: number;
+    from_ayah: number;
+    to_ayah: number;
+    type: string;
+    date: string;
+    rating: string;
+    pages_count?: number;
+  }>,
+  targetDate = new Date().toISOString().slice(0, 10)
+): {
+  todayPages: number;
+  weekPages: number;
+  monthPages: number;
+  totalPages: number;
+} {
+  const refDate = new Date(`${targetDate}T12:00:00Z`);
+  const weekAgo = new Date(refDate.getTime() - 7 * 86400000).toISOString().slice(0, 10);
+  const monthAgo = new Date(refDate.getTime() - 30 * 86400000).toISOString().slice(0, 10);
+
+  let todayPages = 0;
+  let weekPages = 0;
+  let monthPages = 0;
+  let totalPages = 0;
+
+  for (const r of recitations) {
+    const pages = getRecitationMemorizedPages(r);
+    if (pages <= 0) continue;
+    const recDay = (r.date || '').slice(0, 10);
+    totalPages += pages;
+    if (recDay === targetDate) todayPages += pages;
+    if (recDay >= weekAgo && recDay <= targetDate) weekPages += pages;
+    if (recDay >= monthAgo && recDay <= targetDate) monthPages += pages;
+  }
+
+  return {
+    todayPages: Number(todayPages.toFixed(2)),
+    weekPages: Number(weekPages.toFixed(2)),
+    monthPages: Number(monthPages.toFixed(2)),
+    totalPages: Number(totalPages.toFixed(2)),
+  };
+}
+
 export function getSurahByNumber(num: number): QuranSurah | undefined {
   return QURAN_SURAHS.find((s) => s.number === num);
 }
@@ -157,6 +277,10 @@ export interface StudentQuranProgress {
   }>;
   weeklyNewAyahs: number;
   monthlyNewAyahs: number;
+  todayPagesMemorized: number;
+  weeklyPagesMemorized: number;
+  monthlyPagesMemorized: number;
+  totalPagesMemorized: number;
   reviewLevel: string;
 }
 
@@ -168,14 +292,16 @@ export function computeStudentQuranProgress(
     type: string;
     date: string;
     rating: string;
-  }>
+    pages_count?: number;
+  }>,
+  targetDate = new Date().toISOString().slice(0, 10)
 ): StudentQuranProgress {
   // Deduplicated ayah set per surah (ONLY 'حفظ جديد' counts toward memorized ayahs!)
   const memMap = new Map<number, Set<number>>();
   const reviewSurahsRecent = new Set<number>();
-  const now = new Date();
-  const weekAgo = new Date(now.getTime() - 7 * 86400000).toISOString().slice(0, 10);
-  const monthAgo = new Date(now.getTime() - 30 * 86400000).toISOString().slice(0, 10);
+  const refDate = new Date(`${targetDate}T12:00:00Z`);
+  const weekAgo = new Date(refDate.getTime() - 7 * 86400000).toISOString().slice(0, 10);
+  const monthAgo = new Date(refDate.getTime() - 30 * 86400000).toISOString().slice(0, 10);
 
   const weeklySet = new Set<string>();
   const monthlySet = new Set<string>();
@@ -252,6 +378,7 @@ export function computeStudentQuranProgress(
     });
   }
 
+  const pageStats = aggregateMemorizedPages(recitations, targetDate);
   const completionPercent = Math.min(100, Number(((uniqueAyahsMemorized / TOTAL_QURAN_AYAHS) * 100).toFixed(1)));
   const reviewLevel = reviewCount >= 8 ? 'ممتاز ومستمر' : reviewCount >= 3 ? 'جيد ومستقر' : 'يحتاج تكثيف مراجعة';
 
@@ -263,6 +390,10 @@ export function computeStudentQuranProgress(
     juzStatuses,
     weeklyNewAyahs: weeklySet.size,
     monthlyNewAyahs: monthlySet.size,
+    todayPagesMemorized: pageStats.todayPages,
+    weeklyPagesMemorized: pageStats.weekPages,
+    monthlyPagesMemorized: pageStats.monthPages,
+    totalPagesMemorized: pageStats.totalPages,
     reviewLevel,
   };
 }

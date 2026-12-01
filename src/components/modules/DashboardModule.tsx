@@ -30,7 +30,11 @@ import {
   YAxis,
 } from 'recharts';
 import { useItqan } from '../../context/ItqanContext.tsx';
-import { computeStudentQuranProgress } from '../../data/quranSurahs.ts';
+import {
+  aggregateMemorizedPages,
+  computeStudentQuranProgress,
+  formatPagesCount,
+} from '../../data/quranSurahs.ts';
 import { formatGregorianDate, formatHijriDate } from '../../utils/arabic.ts';
 import { PageHeader, SkeletonRows, StatCard } from '../ui/CommonUI.tsx';
 
@@ -62,7 +66,7 @@ export const DashboardModule: React.FC = () => {
     const allPresent = allAtt.filter((r) => r.status === 'حاضر' || r.status === 'متأخر').length;
     const attendanceRate = allAtt.length > 0 ? Math.round((allPresent / allAtt.length) * 100) : 0;
 
-    // Average Quran Progress across filtered students
+    // Average Quran Progress & Memorized Pages across filtered students/recitations
     let progressSum = 0;
     const studentProgressList = students.map((st) => {
       const stRecs = bundle.recitations.filter((r) => r.student_id === st.id);
@@ -71,6 +75,8 @@ export const DashboardModule: React.FC = () => {
       return { student: st, prog };
     });
     const avgQuranProgress = students.length > 0 ? Number((progressSum / students.length).toFixed(1)) : 0;
+    const filteredRecs = bundle.recitations.filter((r) => filterCenter(r.center_id));
+    const filteredPages = aggregateMemorizedPages(filteredRecs);
 
     const upcomingExams = bundle.exams.filter((e) => filterCenter(e.center_id) && e.date >= today).length;
     const certificatesCount = bundle.certificates.filter((c) => filterCenter(c.center_id)).length;
@@ -91,11 +97,16 @@ export const DashboardModule: React.FC = () => {
     }
 
     // Center distribution
-    const centerDistribution = bundle.centers.map((c) => ({
-      name: c.name.replace('مركز ', ''),
-      الطلاب: bundle.students.filter((s) => s.center_id === c.id).length,
-      الحلقات: bundle.circles.filter((cir) => cir.center_id === c.id).length,
-    }));
+    const centerDistribution = bundle.centers.map((c) => {
+      const centerPages = aggregateMemorizedPages(bundle.recitations.filter((r) => r.center_id === c.id));
+      return {
+        name: c.name.replace('مركز ', ''),
+        الطلاب: bundle.students.filter((s) => s.center_id === c.id).length,
+        الحلقات: bundle.circles.filter((cir) => cir.center_id === c.id).length,
+        صفحات_اليوم: centerPages.todayPages,
+        إجمالي_الصفحات: centerPages.totalPages,
+      };
+    });
 
     // Memorization levels pie
     const memLevelsMap = new Map<string, number>();
@@ -110,10 +121,13 @@ export const DashboardModule: React.FC = () => {
       const recs = bundle.recitations.filter((r) => r.circle_id === c.id);
       const avgScore =
         recs.length > 0 ? Math.round(recs.reduce((acc, r) => acc + r.mem_score, 0) / recs.length) : 0;
+      const circlePages = aggregateMemorizedPages(recs);
       return {
         name: c.name.replace('حلقة ', ''),
         متوسط_الدرجة: avgScore,
         الطلاب: students.filter((s) => s.circle_id === c.id).length,
+        صفحات_اليوم: circlePages.todayPages,
+        إجمالي_الصفحات: circlePages.totalPages,
       };
     });
 
@@ -151,6 +165,9 @@ export const DashboardModule: React.FC = () => {
       absentToday,
       attendanceRate,
       avgQuranProgress,
+      todayPages: filteredPages.todayPages,
+      weekPages: filteredPages.weekPages,
+      totalPages: filteredPages.totalPages,
       upcomingExams,
       certificatesCount,
       activeCourses,
@@ -279,6 +296,14 @@ export const DashboardModule: React.FC = () => {
           onClick={() => setActiveSection(role === 'student' ? 'progress' : 'attendance')}
         />
         <StatCard
+          label="صفحات الحفظ اليوم"
+          value={`${formatPagesCount(stats.todayPages)} ص`}
+          subtext={`الإجمالي: ${formatPagesCount(stats.totalPages)} صفحة`}
+          icon={<BookOpen className="w-5 h-5" />}
+          accent="emerald"
+          onClick={() => setActiveSection('recitations')}
+        />
+        <StatCard
           label="متوسط الإنجاز القرآني"
           value={`${stats.avgQuranProgress}%`}
           subtext="احتساب فريد دون تكرار"
@@ -317,14 +342,16 @@ export const DashboardModule: React.FC = () => {
             </span>
           </div>
           <div className="rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3 flex items-center justify-between">
-            <span className="text-xs text-slate-500 dark:text-slate-400">الشهادات الصادرة</span>
-            <span className="text-sm font-bold text-slate-900 dark:text-white tabular-nums">{stats.certificatesCount}</span>
+            <span className="text-xs text-slate-500 dark:text-slate-400">صفحات الأسبوع</span>
+            <span className="text-sm font-bold text-emerald-700 dark:text-emerald-400 tabular-nums">
+              {formatPagesCount(stats.weekPages)} ص
+            </span>
           </div>
           <div className="rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3 flex items-center justify-between">
-            <span className="text-xs text-slate-500 dark:text-slate-400">الدورات النشطة</span>
+            <span className="text-xs text-slate-500 dark:text-slate-400">الشهادات والدورات</span>
             <span className="inline-flex items-center gap-1.5 text-sm font-bold text-[#064E3B] dark:text-emerald-400 tabular-nums">
               <GraduationCap className="w-4 h-4" />
-              {stats.activeCourses}
+              {stats.certificatesCount} / {stats.activeCourses}
             </span>
           </div>
           <div className="rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3 flex items-center justify-between">

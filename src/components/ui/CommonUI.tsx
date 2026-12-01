@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Download, Share, X } from 'lucide-react';
+import { AlertTriangle, Download, Share, Trash2, X } from 'lucide-react';
 import { usePWAInstall } from '../../hooks/usePWA.ts';
 
 export const BrandMark: React.FC<{ size?: number }> = ({ size = 36 }) => (
@@ -207,3 +207,61 @@ export const Modal: React.FC<{
     </div>
   );
 };
+
+export const ConfirmDeleteModal: React.FC<{
+  open: boolean;
+  onClose: () => void;
+  onConfirm: () => void | Promise<void>;
+  title: string;
+  itemName?: string;
+  description: string;
+  warning?: string;
+  confirmLabel?: string;
+  busy?: boolean;
+  confirmTestId?: string;
+}> = ({
+  open,
+  onClose,
+  onConfirm,
+  title,
+  itemName,
+  description,
+  warning,
+  confirmLabel = 'نعم، تأكيد الحذف',
+  busy = false,
+  confirmTestId,
+}) => (
+  <Modal open={open} onClose={() => !busy && onClose()} title={title} maxWidth="max-w-md">
+    <div className="space-y-4">
+      <div className="flex items-start gap-3 rounded-2xl border border-rose-200 dark:border-rose-900/60 bg-rose-50/70 dark:bg-rose-950/30 p-3.5 text-xs text-rose-800 dark:text-rose-200 leading-relaxed">
+        <AlertTriangle className="w-5 h-5 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+        <div>
+          <p className="font-bold">{itemName ? `سيتم حذف «${itemName}»` : description}</p>
+          {itemName && <p className="mt-1">{description}</p>}
+          {warning && <p className="mt-1.5 font-semibold text-rose-700 dark:text-rose-300">{warning}</p>}
+        </div>
+      </div>
+
+      <div className="flex justify-end gap-2 pt-1">
+        <button
+          type="button"
+          disabled={busy}
+          onClick={onClose}
+          className="rounded-xl border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50"
+        >
+          إلغاء
+        </button>
+        <button
+          type="button"
+          data-testid={confirmTestId}
+          disabled={busy}
+          onClick={onConfirm}
+          className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+        >
+          <Trash2 className="w-3.5 h-3.5" />
+          <span>{busy ? 'جاري الحذف...' : confirmLabel}</span>
+        </button>
+      </div>
+    </div>
+  </Modal>
+);
