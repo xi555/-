@@ -25,6 +25,7 @@ export interface SyncStatusSnapshot {
   isOnline: boolean;
   isSyncing: boolean;
   isPolling: boolean;
+  isRealtimeConnected: boolean;
   pendingCount: number;
   pendingMutations: OutboxMutation[];
   syncHistory: SyncOperationLog[];
@@ -36,8 +37,15 @@ export interface SyncStatusSnapshot {
   conflicts: SyncConflict[];
 }
 
+export interface RemoteSyncEvent {
+  revision: number;
+  tables?: string[];
+  sourceDeviceId?: string;
+}
+
 export interface SyncManagerCallbacks {
   onAfterPush?: (meta?: { appliedIds: string[]; selective: boolean }) => Promise<void>;
+  onRemoteUpdate?: (event: RemoteSyncEvent) => Promise<void> | void;
   onSyncSuccess?: (appliedCount: number) => void;
   onSyncConflicts?: (conflicts: SyncConflict[]) => void;
   onSyncError?: (message: string) => void;
@@ -86,6 +94,28 @@ export const SYNC_TABLE_LABELS: Record<string, string> = {
   settings: 'إعدادات المركز',
 };
 
+function deduplicateBundleArrays(bundle: SystemStateBundle): SystemStateBundle {
+  const next: SystemStateBundle = { ...bundle };
+  for (const spec of SYNCABLE_MERGE_ORDER) {
+    const raw = next[spec.bundleKey];
+    if (!Array.isArray(raw)) continue;
+    const seen = new Set<string>();
+    const deduped: Record<string, unknown>[] = [];
+    for (const item of raw as unknown as Record<string, unknown>[]) {
+      const key = String(item?.[spec.idField] || '');
+      if (!key) {
+        deduped.push(item);
+        continue;
+      }
+      if (seen.has(key)) continue;
+      seen.add(key);
+      deduped.push(item);
+    }
+    (next as unknown as Record<string, unknown>)[spec.bundleKey] = deduped;
+  }
+  return next;
+}
+
 /**
  * Re-applies any unpushed or conflicted IndexedDB outbox mutations on top of a
  * freshly pulled server bundle so local offline edits are never silently overwritten.
@@ -94,9 +124,10 @@ export function applyPendingOutboxOverlay(
   bundle: SystemStateBundle,
   pendingMutations: OutboxMutation[]
 ): SystemStateBundle {
-  if (!pendingMutations || pendingMutations.length === 0) return bundle;
+  const cleanBundle = deduplicateBundleArrays(bundle);
+  if (!pendingMutations || pendingMutations.length === 0) return cleanBundle;
 
-  const next: SystemStateBundle = { ...bundle };
+  const next: SystemStateBundle = { ...cleanBundle };
   for (const m of pendingMutations) {
     if (m.table === 'users') continue;
     const bundleKey = (m.table === 'center_settings' ? 'settings' : m.table) as keyof SystemStateBundle;
@@ -105,14 +136,17 @@ export function applyPendingOutboxOverlay(
 
     const arr = [...(currentVal as unknown[])] as Record<string, unknown>[];
     const idField = m.table === 'center_settings' ? 'center_id' : 'id';
-    const recKey = m.record?.[idField];
-    const idx = arr.findIndex((item) => item[idField] === recKey);
+    const recKey = String(m.record?.[idField] || '');
+    const idx = recKey ? arr.findIndex((item) => String(item?.[idField] || '') === recKey) : -1;
 
     if (m.op === 'delete') {
       if (idx >= 0) arr.splice(idx, 1);
-    } else {
-      if (idx >= 0) arr[idx] = { ...arr[idx], ...m.record };
-      else arr.unshift(m.record);
+    } else if (recKey) {
+      if (idx >= 0) {
+        arr[idx] = { ...arr[idx], ...m.record };
+      } else {
+        arr.unshift(m.record);
+      }
     }
 
     (next as unknown as Record<string, unknown>)[bundleKey] = arr;
@@ -147,29 +181,6 @@ const SYNCABLE_MERGE_ORDER: Array<{
   { bundleKey: 'settings', syncTable: 'center_settings', idField: 'center_id' },
 ];
 
-function isLocalCenterSettingCustomized(
-  localRec: Record<string, unknown>,
-  remoteRec: Record<string, unknown>
-): boolean {
-  const localLogo = typeof localRec.logo_data_url === 'string' ? localRec.logo_data_url : '';
-  const remoteLogo = typeof remoteRec.logo_data_url === 'string' ? remoteRec.logo_data_url : '';
-  const localTemplates = Array.isArray(localRec.certificate_templates) ? localRec.certificate_templates : [];
-  const remoteTemplates = Array.isArray(remoteRec.certificate_templates) ? remoteRec.certificate_templates : [];
-  const localSig = typeof localRec.signature_data_url === 'string' ? localRec.signature_data_url : '';
-  const remoteSig = typeof remoteRec.signature_data_url === 'string' ? remoteRec.signature_data_url : '';
-
-  return (
-    (localLogo.length > 0 && remoteLogo.length === 0) ||
-    (Number(localRec.logo_deleted || 0) === 1 && Number(remoteRec.logo_deleted || 0) === 0) ||
-    (localTemplates.length > 0 && remoteTemplates.length === 0) ||
-    (localSig.length > 0 && remoteSig.length === 0) ||
-    (Number(localRec.logo_size || 160) !== 160 && Number(remoteRec.logo_size || 160) === 160) ||
-    (typeof localRec.logo_position === 'string' &&
-      localRec.logo_position !== 'top-center' &&
-      remoteRec.logo_position === 'top-center')
-  );
-}
-
 export interface NonDestructiveMergeResult {
   mergedBundle: SystemStateBundle;
   recoveryMutations: Array<{ table: string; record: Record<string, unknown> }>;
@@ -177,9 +188,9 @@ export interface NonDestructiveMergeResult {
 }
 
 /**
- * Merges a freshly fetched remote bundle with the existing IndexedDB bundle
- * without losing user-added records or customized center settings if the server
- * restarted with a fresh/reset database after an app update.
+ * Uses the central/cloud bundle as Single Source of Truth while preserving only
+ * unpushed local outbox mutations. Only performs local disaster-recovery if the
+ * server DB instance ID itself changed and the new remote DB is completely empty.
  */
 export function mergeBundlesNonDestructive(
   localBundle: SystemStateBundle | null,
@@ -187,33 +198,37 @@ export function mergeBundlesNonDestructive(
   pendingMutations: OutboxMutation[],
   previousServerInstanceId: string | null
 ): NonDestructiveMergeResult {
-  if (!localBundle) {
-    return {
-      mergedBundle: applyPendingOutboxOverlay(remoteBundle, pendingMutations),
-      recoveryMutations: [],
-      serverResetDetected: false,
-    };
-  }
-
-  const localHasData =
-    (localBundle.centers?.length || 0) > 0 ||
-    (localBundle.students?.length || 0) > 0 ||
-    (localBundle.teachers?.length || 0) > 0 ||
-    (localBundle.certificates?.length || 0) > 0 ||
-    (localBundle.recitations?.length || 0) > 0;
-
-  const remoteLooksFreshEmpty =
-    (remoteBundle.centers?.length || 0) === 0 &&
-    (remoteBundle.students?.length || 0) === 0 &&
-    (remoteBundle.certificates?.length || 0) === 0;
-
   const instanceChanged = Boolean(
     previousServerInstanceId &&
       remoteBundle.db_instance_id &&
       previousServerInstanceId !== remoteBundle.db_instance_id
   );
 
-  const serverResetDetected = instanceChanged || (localHasData && remoteLooksFreshEmpty);
+  const localHasData = Boolean(
+    localBundle &&
+      ((localBundle.centers?.length || 0) > 0 ||
+        (localBundle.students?.length || 0) > 0 ||
+        (localBundle.teachers?.length || 0) > 0 ||
+        (localBundle.certificates?.length || 0) > 0 ||
+        (localBundle.recitations?.length || 0) > 0)
+  );
+
+  const remoteLooksFreshEmpty =
+    (remoteBundle.centers?.length || 0) === 0 &&
+    (remoteBundle.students?.length || 0) === 0 &&
+    (remoteBundle.certificates?.length || 0) === 0;
+
+  // Never resurrect deleted/stale local records over a legitimate central database
+  // unless the physical DB instance UUID actually changed to a brand-new empty DB.
+  const serverResetDetected = instanceChanged && localHasData && remoteLooksFreshEmpty;
+
+  if (!localBundle || !serverResetDetected) {
+    return {
+      mergedBundle: applyPendingOutboxOverlay(remoteBundle, pendingMutations),
+      recoveryMutations: [],
+      serverResetDetected: false,
+    };
+  }
 
   const pendingDeleteKeys = new Set(
     pendingMutations
@@ -253,49 +268,9 @@ export function mergeBundlesNonDestructive(
 
       const remoteIdx = remoteMap.get(key);
       if (remoteIdx === undefined) {
-        if (serverResetDetected) {
-          remoteArr.push(localRec);
-          remoteMap.set(key, remoteArr.length - 1);
-          recoveryMutations.push({ table: spec.syncTable, record: localRec });
-        }
-        continue;
-      }
-
-      const remoteRec = remoteArr[remoteIdx];
-      if (spec.bundleKey === 'settings') {
-        if (serverResetDetected || isLocalCenterSettingCustomized(localRec, remoteRec)) {
-          const mergedSetting: Record<string, unknown> = {
-            ...remoteRec,
-            ...localRec,
-            logo_data_url:
-              Number(localRec.logo_deleted || 0) === 1
-                ? ''
-                : (localRec.logo_data_url as string) || (remoteRec.logo_data_url as string) || '',
-            logo_deleted:
-              Number(localRec.logo_deleted || 0) === 1
-                ? 1
-                : (localRec.logo_data_url as string)
-                ? 0
-                : Number(remoteRec.logo_deleted || 0),
-            certificate_templates:
-              Array.isArray(localRec.certificate_templates) && localRec.certificate_templates.length > 0
-                ? localRec.certificate_templates
-                : remoteRec.certificate_templates || [],
-          };
-          remoteArr[remoteIdx] = mergedSetting;
-          if (serverResetDetected) {
-            recoveryMutations.push({ table: spec.syncTable, record: mergedSetting });
-          }
-        }
-      } else if (serverResetDetected) {
-        const localUpdated = String(localRec.updated_at || '');
-        const remoteUpdated = String(remoteRec.updated_at || '');
-        const localVer = Number(localRec.version || 0);
-        const remoteVer = Number(remoteRec.version || 0);
-        if (localUpdated > remoteUpdated || localVer > remoteVer) {
-          remoteArr[remoteIdx] = localRec;
-          recoveryMutations.push({ table: spec.syncTable, record: localRec });
-        }
+        remoteArr.push(localRec);
+        remoteMap.set(key, remoteArr.length - 1);
+        recoveryMutations.push({ table: spec.syncTable, record: localRec });
       }
     }
 
@@ -305,7 +280,7 @@ export function mergeBundlesNonDestructive(
   return {
     mergedBundle: applyPendingOutboxOverlay(merged, pendingMutations),
     recoveryMutations,
-    serverResetDetected,
+    serverResetDetected: true,
   };
 }
 
@@ -319,6 +294,7 @@ export class SyncManager {
         : true,
     isSyncing: false,
     isPolling: false,
+    isRealtimeConnected: false,
     pendingCount: 0,
     pendingMutations: [],
     syncHistory: [],
@@ -338,16 +314,25 @@ export class SyncManager {
 
   private listeners = new Set<SyncListener>();
   private authToken: string | null = null;
+  private ownerUserId: string | null = null;
+  private knownRevision = 0;
   private callbacks: SyncManagerCallbacks = {};
   private activeFlush: Promise<{ appliedCount: number; conflicts: SyncConflict[] }> | null = null;
   private activeProbe: Promise<boolean> | null = null;
+  private activeVersionCheck: Promise<void> | null = null;
+  private activeRemoteUpdate: Promise<void> | null = null;
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
+  private versionPollTimer: ReturnType<typeof setInterval> | null = null;
+  private sseAbortController: AbortController | null = null;
+  private sseReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private sseReconnectAttempt = 0;
   private consecutiveProbeFailures = 0;
   private pollingEnabled = false;
   private initialized = false;
   private boundOnOnline: (() => void) | null = null;
   private boundOnOffline: (() => void) | null = null;
   private boundOnVisibility: (() => void) | null = null;
+  private boundOnFocus: (() => void) | null = null;
 
   constructor(options: SyncManagerOptions = {}) {
     this.basePollIntervalMs = options.basePollIntervalMs ?? 5000;
@@ -365,13 +350,20 @@ export class SyncManager {
 
       this.boundOnOnline = () => {
         this.consecutiveProbeFailures = 0;
-        void this.probeConnectivity();
+        this.sseReconnectAttempt = 0;
+        void this.probeConnectivity().then((online) => {
+          if (online && this.isRemoteAuthenticated()) {
+            this.startRealtimeSubscription();
+            void this.checkRemoteVersion();
+          }
+        });
       };
 
       this.boundOnOffline = () => {
         const wasOnline = this.snapshot.isOnline;
         this.consecutiveProbeFailures = 0;
-        this.updateSnapshot({ isOnline: false });
+        this.stopRealtimeSubscription();
+        this.updateSnapshot({ isOnline: false, isRealtimeConnected: false });
         if (wasOnline) {
           this.callbacks.onConnectivityChange?.(false);
         }
@@ -383,12 +375,24 @@ export class SyncManager {
           if (!this.snapshot.isOnline || this.hasActionablePending()) {
             this.consecutiveProbeFailures = 0;
             void this.probeConnectivity();
+          } else if (this.isRemoteAuthenticated()) {
+            void this.checkRemoteVersion();
+            if (!this.snapshot.isRealtimeConnected) {
+              this.startRealtimeSubscription();
+            }
           }
+        }
+      };
+
+      this.boundOnFocus = () => {
+        if (this.isRemoteAuthenticated() && this.snapshot.isOnline) {
+          void this.checkRemoteVersion();
         }
       };
 
       window.addEventListener('online', this.boundOnOnline);
       window.addEventListener('offline', this.boundOnOffline);
+      window.addEventListener('focus', this.boundOnFocus);
       document.addEventListener('visibilitychange', this.boundOnVisibility);
     }
 
@@ -398,6 +402,9 @@ export class SyncManager {
           this.evaluatePolling();
           if (!this.snapshot.isOnline || this.hasActionablePending()) {
             void this.probeConnectivity();
+          }
+          if (this.isRemoteAuthenticated() && this.snapshot.isOnline) {
+            this.startRealtimeSubscription();
           }
         })
         .catch(() => {
@@ -409,10 +416,12 @@ export class SyncManager {
 
     return () => {
       this.pollingEnabled = false;
+      this.stopRealtimeSubscription();
       this.stopReconnectionPolling();
       if (typeof window !== 'undefined' && this.initialized) {
         if (this.boundOnOnline) window.removeEventListener('online', this.boundOnOnline);
         if (this.boundOnOffline) window.removeEventListener('offline', this.boundOnOffline);
+        if (this.boundOnFocus) window.removeEventListener('focus', this.boundOnFocus);
         if (this.boundOnVisibility) document.removeEventListener('visibilitychange', this.boundOnVisibility);
         this.initialized = false;
       }
@@ -435,37 +444,69 @@ export class SyncManager {
     this.callbacks = callbacks;
   }
 
-  setAuthToken(token: string | null): void {
+  setKnownRevision(revision?: number | null): void {
+    if (typeof revision === 'number' && Number.isFinite(revision) && revision > this.knownRevision) {
+      this.knownRevision = revision;
+    }
+  }
+
+  getKnownRevision(): number {
+    return this.knownRevision;
+  }
+
+  setAuthToken(token: string | null, ownerUserId?: string | null): void {
     const prev = this.authToken;
+    const prevOwner = this.ownerUserId;
     this.authToken = token;
+    if (ownerUserId !== undefined) {
+      this.ownerUserId = ownerUserId;
+    }
 
     if (!token) {
+      this.ownerUserId = null;
+      this.knownRevision = 0;
+      this.stopRealtimeSubscription();
       this.stopReconnectionPolling();
-      this.updateSnapshot({ isSyncing: false, lastError: null, conflicts: [] });
+      this.updateSnapshot({ isSyncing: false, isRealtimeConnected: false, lastError: null, conflicts: [] });
+      if (typeof indexedDB !== 'undefined') {
+        void this.refreshFromStorage().catch(() => {});
+      }
       return;
     }
 
     if (token === 'local-offline-session') {
+      this.stopRealtimeSubscription();
       this.stopReconnectionPolling();
+      this.updateSnapshot({ isRealtimeConnected: false });
       return;
     }
 
-    if (token !== prev && typeof indexedDB !== 'undefined') {
-      void this.refreshFromStorage()
-        .then((snap) => {
-          if (snap.pendingCount > 0) {
-            if (this.snapshot.isOnline) {
-              void this.selectiveSync({ suppressErrorToast: true, autoTriggered: true });
-            } else {
-              this.evaluatePolling();
+    const sessionChanged = token !== prev || (ownerUserId !== undefined && ownerUserId !== prevOwner);
+    if (sessionChanged) {
+      this.sseReconnectAttempt = 0;
+      if (typeof indexedDB !== 'undefined') {
+        void this.refreshFromStorage()
+          .then((snap) => {
+            if (snap.pendingCount > 0) {
+              if (this.snapshot.isOnline) {
+                void this.selectiveSync({ suppressErrorToast: true, autoTriggered: true });
+              } else {
+                this.evaluatePolling();
+              }
             }
-          }
-        })
-        .catch(() => {
-          // ignore
-        });
+          })
+          .catch(() => {
+            // ignore
+          });
+      }
+      if (this.pollingEnabled && this.snapshot.isOnline) {
+        this.startRealtimeSubscription();
+      }
     } else {
       this.evaluatePolling();
+      if (this.pollingEnabled && this.snapshot.isOnline && !this.sseAbortController) {
+        this.startRealtimeSubscription();
+      }
     }
   }
 
@@ -527,6 +568,211 @@ export class SyncManager {
     }
   }
 
+  private startRealtimeSubscription(): void {
+    if (!this.pollingEnabled || !this.isRemoteAuthenticated() || !this.snapshot.isOnline) {
+      return;
+    }
+    if (typeof fetch !== 'function') return;
+
+    if (!this.versionPollTimer && typeof setInterval !== 'undefined') {
+      this.versionPollTimer = setInterval(() => {
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+        if (!this.isRemoteAuthenticated() || !this.snapshot.isOnline) return;
+        void this.checkRemoteVersion();
+      }, 4500);
+    }
+
+    if (!this.sseAbortController) {
+      void this.openEventStream();
+    }
+  }
+
+  private stopRealtimeSubscription(): void {
+    if (this.sseReconnectTimer) {
+      clearTimeout(this.sseReconnectTimer);
+      this.sseReconnectTimer = null;
+    }
+    if (this.versionPollTimer) {
+      clearInterval(this.versionPollTimer);
+      this.versionPollTimer = null;
+    }
+    if (this.sseAbortController) {
+      this.sseAbortController.abort();
+      this.sseAbortController = null;
+    }
+    if (this.snapshot.isRealtimeConnected) {
+      this.updateSnapshot({ isRealtimeConnected: false });
+    }
+  }
+
+  private scheduleSseReconnect(): void {
+    if (this.sseReconnectTimer) return;
+    if (!this.pollingEnabled || !this.isRemoteAuthenticated() || !this.snapshot.isOnline) return;
+    const delay = Math.min(15000, 1000 * Math.pow(2, Math.min(this.sseReconnectAttempt, 4)));
+    this.sseReconnectAttempt += 1;
+    this.sseReconnectTimer = setTimeout(() => {
+      this.sseReconnectTimer = null;
+      this.startRealtimeSubscription();
+    }, delay);
+  }
+
+  private async triggerRemoteUpdate(event: RemoteSyncEvent): Promise<void> {
+    if (this.activeRemoteUpdate) {
+      await this.activeRemoteUpdate;
+      return;
+    }
+    this.activeRemoteUpdate = Promise.resolve(this.callbacks.onRemoteUpdate?.(event))
+      .then(() => {
+        if (event.revision > this.knownRevision) {
+          this.knownRevision = event.revision;
+        }
+      })
+      .catch(() => {
+        // leave knownRevision unchanged so next heartbeat retries
+      })
+      .finally(() => {
+        this.activeRemoteUpdate = null;
+      });
+    await this.activeRemoteUpdate;
+  }
+
+  async checkRemoteVersion(): Promise<void> {
+    if (this.activeVersionCheck) return this.activeVersionCheck;
+    if (!this.isRemoteAuthenticated() || !this.snapshot.isOnline || this.activeFlush) return;
+
+    this.activeVersionCheck = (async () => {
+      try {
+        const res = await apiFetchJson<{
+          revision: number;
+          db_instance_id?: string;
+        }>('/api/sync/version', {
+          headers: {
+            Authorization: `Bearer ${this.authToken}`,
+          },
+        });
+        if (typeof res?.revision === 'number' && res.revision > this.knownRevision) {
+          await this.triggerRemoteUpdate({ revision: res.revision });
+        }
+      } catch {
+        // ignore transient version check failures
+      }
+    })().finally(() => {
+      this.activeVersionCheck = null;
+    });
+
+    return this.activeVersionCheck;
+  }
+
+  private async openEventStream(): Promise<void> {
+    if (!this.pollingEnabled || !this.isRemoteAuthenticated() || !this.snapshot.isOnline) return;
+    if (this.sseAbortController) return;
+
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    if (!controller) return;
+    this.sseAbortController = controller;
+    const tokenSnapshot = this.authToken;
+
+    try {
+      const response = await fetch(resolveApiUrl('/api/sync/events'), {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${tokenSnapshot}`,
+          Accept: 'text/event-stream',
+        },
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+
+      if (controller.signal.aborted || this.authToken !== tokenSnapshot) return;
+
+      if (!response.ok || !response.body) {
+        if (response.status === 401 || response.status === 403) {
+          this.stopRealtimeSubscription();
+          return;
+        }
+        throw new Error(`SSE HTTP ${response.status}`);
+      }
+
+      this.sseReconnectAttempt = 0;
+      this.updateSnapshot({ isRealtimeConnected: true });
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+
+      while (!controller.signal.aborted && this.authToken === tokenSnapshot) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        buffer = buffer.replace(/\r\n/g, '\n');
+
+        let splitIdx = buffer.indexOf('\n\n');
+        while (splitIdx !== -1) {
+          const rawEvent = buffer.slice(0, splitIdx);
+          buffer = buffer.slice(splitIdx + 2);
+          splitIdx = buffer.indexOf('\n\n');
+
+          if (!rawEvent.trim() || rawEvent.trim().startsWith(':')) continue;
+
+          let eventName = 'message';
+          const dataLines: string[] = [];
+          for (const line of rawEvent.split('\n')) {
+            if (line.startsWith('event:')) {
+              eventName = line.slice(6).trim();
+            } else if (line.startsWith('data:')) {
+              dataLines.push(line.slice(5).trim());
+            }
+          }
+          if (dataLines.length === 0) continue;
+
+          try {
+            const payload = JSON.parse(dataLines.join('\n')) as {
+              type?: string;
+              revision?: number;
+              tables?: string[];
+              sourceDeviceId?: string;
+            };
+            const rev = typeof payload?.revision === 'number' ? payload.revision : 0;
+            if (eventName === 'connected') {
+              if (rev > this.knownRevision) {
+                void this.triggerRemoteUpdate({
+                  revision: rev,
+                  tables: payload.tables,
+                  sourceDeviceId: payload.sourceDeviceId,
+                });
+              }
+            } else if (eventName === 'sync_update' && rev > this.knownRevision) {
+              const myDeviceId = getDeviceId();
+              if (payload.sourceDeviceId && payload.sourceDeviceId === myDeviceId && this.activeFlush) {
+                // This client's activeFlush onAfterPush will update the bundle cleanly.
+              } else {
+                void this.triggerRemoteUpdate({
+                  revision: rev,
+                  tables: payload.tables,
+                  sourceDeviceId: payload.sourceDeviceId,
+                });
+              }
+            }
+          } catch {
+            // ignore malformed event payload
+          }
+        }
+      }
+    } catch {
+      // stream interrupted or failed; will reconnect via scheduleSseReconnect
+    } finally {
+      if (this.sseAbortController === controller) {
+        this.sseAbortController = null;
+      }
+      if (this.snapshot.isRealtimeConnected) {
+        this.updateSnapshot({ isRealtimeConnected: false });
+      }
+      if (!controller.signal.aborted && this.pollingEnabled && this.isRemoteAuthenticated() && this.snapshot.isOnline) {
+        this.scheduleSseReconnect();
+      }
+    }
+  }
+
   async probeConnectivity(): Promise<boolean> {
     if (this.activeProbe) {
       return this.activeProbe;
@@ -542,7 +788,8 @@ export class SyncManager {
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       const wasOnline = this.snapshot.isOnline;
       this.consecutiveProbeFailures += 1;
-      this.updateSnapshot({ isOnline: false, lastProbeAt: new Date().toISOString() });
+      this.stopRealtimeSubscription();
+      this.updateSnapshot({ isOnline: false, isRealtimeConnected: false, lastProbeAt: new Date().toISOString() });
       if (wasOnline) {
         this.callbacks.onConnectivityChange?.(false);
       }
@@ -600,6 +847,8 @@ export class SyncManager {
             autoTriggered: true,
           });
         }
+        this.startRealtimeSubscription();
+        await this.checkRemoteVersion().catch(() => {});
       }
 
       this.evaluatePolling();
@@ -607,8 +856,10 @@ export class SyncManager {
     }
 
     this.consecutiveProbeFailures += 1;
+    this.stopRealtimeSubscription();
     this.updateSnapshot({
       isOnline: false,
+      isRealtimeConnected: false,
       lastProbeAt: nowIso,
     });
     if (wasOnline) {
@@ -623,7 +874,7 @@ export class SyncManager {
       return this.snapshot;
     }
     const [outbox, meta, syncHistory] = await Promise.all([
-      getOutboxMutations(),
+      getOutboxMutations(this.ownerUserId || undefined),
       getOfflineMeta(),
       getSyncOperationLogs(),
     ]);
@@ -670,6 +921,7 @@ export class SyncManager {
       op,
       record,
       base_version: inferredBaseVersion,
+      owner_user_id: this.ownerUserId || undefined,
     });
     const idField = table === 'center_settings' ? 'center_id' : 'id';
     await upsertSyncOperationLog({
@@ -746,7 +998,7 @@ export class SyncManager {
   }
 
   private async executeFlush(options: FlushOptions): Promise<{ appliedCount: number; conflicts: SyncConflict[] }> {
-    const allOutbox = await getOutboxMutations();
+    const allOutbox = await getOutboxMutations(this.ownerUserId || undefined);
     const conflictIds = new Set(this.snapshot.conflicts.map((c) => c.mutationId));
     const batch = options.retryConflicted
       ? allOutbox
@@ -766,6 +1018,7 @@ export class SyncManager {
         const result = await apiFetchJson<{
           appliedIds: string[];
           conflicts: SyncConflict[];
+          sync_revision?: number;
         }>('/api/sync/push', {
           method: 'POST',
           headers: {
@@ -785,6 +1038,9 @@ export class SyncManager {
 
         appliedIds = result.appliedIds || [];
         appliedCount = appliedIds.length;
+        if (typeof result.sync_revision === 'number') {
+          this.setKnownRevision(result.sync_revision);
+        }
         await removeOutboxMutations(appliedIds);
         await markSyncOperationsStatus(appliedIds, 'تمت المزامنة');
 

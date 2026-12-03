@@ -15,10 +15,12 @@ export class ApiClientError extends Error {
   }
 }
 
-const API_BASE_URL =
+const RAW_API_BASE_URL =
   typeof import.meta !== 'undefined' && import.meta.env && typeof import.meta.env.VITE_API_BASE_URL === 'string'
     ? import.meta.env.VITE_API_BASE_URL.trim().replace(/\/api\/?$/i, '').replace(/\/+$/, '')
     : '';
+
+const API_BASE_URL = /^https?:\/\//i.test(RAW_API_BASE_URL) ? RAW_API_BASE_URL : '';
 
 export function resolveApiUrl(input: string): string {
   if (/^https?:\/\//i.test(input)) return input;

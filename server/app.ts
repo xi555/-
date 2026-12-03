@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import dotenv from 'dotenv';
+import { EventEmitter } from 'events';
 import express from 'express';
 import { calculateRecitationPages, validateAyahRange } from '../src/data/quranSurahs.ts';
 import type { PermissionKey, UserRole } from '../src/types/itqan.ts';
@@ -30,6 +31,48 @@ import { createInitialSuperAdmin, seedPreviewCentersData, seedReferenceTables } 
 
 dotenv.config();
 
+export interface SyncBroadcastEvent {
+  revision: number;
+  tables: string[];
+  sourceDeviceId: string;
+  actorId: string;
+  centerId: string | null;
+  timestamp: string;
+}
+
+const syncEventHub = new EventEmitter();
+syncEventHub.setMaxListeners(250);
+
+async function getCurrentSyncRevision(db: ItqanDb): Promise<number> {
+  const row = await queryOne<{ value: string }>(db, "SELECT value FROM system_meta WHERE key = 'sync_revision'");
+  const parsed = Number.parseInt(row?.value || '1', 10);
+  return Number.isFinite(parsed) && parsed >= 1 ? parsed : 1;
+}
+
+async function bumpSyncRevision(
+  db: ItqanDb,
+  meta: { tables: string[]; sourceDeviceId?: string; actorId: string; centerId?: string | null }
+): Promise<number> {
+  const current = await getCurrentSyncRevision(db);
+  const next = current + 1;
+  await runSql(
+    db,
+    "INSERT INTO system_meta (key, value) VALUES ('sync_revision', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+    [String(next)]
+  );
+  await db.persistNow();
+  const payload: SyncBroadcastEvent = {
+    revision: next,
+    tables: meta.tables,
+    sourceDeviceId: meta.sourceDeviceId || 'server',
+    actorId: meta.actorId,
+    centerId: meta.centerId ?? null,
+    timestamp: new Date().toISOString(),
+  };
+  syncEventHub.emit('sync_update', payload);
+  return next;
+}
+
 function parseJsonSafe<T>(str: unknown, fallback: T): T {
   if (typeof str !== 'string') return fallback;
   try {
@@ -55,6 +98,7 @@ export async function ensureServerReady(): Promise<{ db: ItqanDb; dbInstanceId: 
       'db_instance_id',
       () => `db-${crypto.randomUUID()}`
     );
+    await getOrCreateSystemMeta(db, 'sync_revision', () => '1');
     await seedReferenceTables(db);
     await db.persistNow();
     return { db, dbInstanceId };
@@ -68,9 +112,11 @@ export async function ensureServerReady(): Promise<{ db: ItqanDb; dbInstanceId: 
 export function createApiApp(): express.Express {
   const app = express();
   app.use(express.json({ limit: '15mb' }));
-  app.use('/api', (_req, res, next) => {
+  app.use('/api', (req, res, next) => {
     res.setHeader('Cache-Control', 'no-store');
-    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    if (!req.path.startsWith('/sync/events')) {
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    }
     next();
   });
 
@@ -355,6 +401,11 @@ export function createApiApp(): express.Express {
           ]
         );
         await currentDb.persistNow();
+        await bumpSyncRevision(currentDb, {
+          tables: ['notifications'],
+          actorId: targetUser.id,
+          centerId: targetUser.center_id,
+        });
       }
       res.json({
         ok: true,
@@ -409,6 +460,11 @@ export function createApiApp(): express.Express {
         entityId: user.id,
       });
       await currentDb.persistNow();
+      await bumpSyncRevision(currentDb, {
+        tables: ['users'],
+        actorId: user.id,
+        centerId: user.center_id,
+      });
       const refreshed = await loadUserWithPermissions(currentDb, user.id);
       res.json({ ok: true, user: refreshed });
     })
@@ -439,6 +495,82 @@ export function createApiApp(): express.Express {
   app.get('/api/auth/me', authMiddleware, (req: AuthRequest, res) => {
     res.json({ user: req.authUser });
   });
+
+  // Real-Time Sync Revision Check (also serves as Serverless/Vercel fallback check)
+  app.get(
+    '/api/sync/version',
+    authMiddleware,
+    safe(async (_req: AuthRequest, res) => {
+      const { db: currentDb, dbInstanceId } = await ensureServerReady();
+      const revision = await getCurrentSyncRevision(currentDb);
+      res.json({
+        revision,
+        db_instance_id: dbInstanceId,
+        server_time: new Date().toISOString(),
+      });
+    })
+  );
+
+  // Real-Time Server-Sent Events Stream for instant Multi-Device Synchronization
+  app.get(
+    '/api/sync/events',
+    authMiddleware,
+    safe(async (req: AuthRequest, res) => {
+      const { db: currentDb, dbInstanceId } = await ensureServerReady();
+      const actor = req.authUser!;
+      const initialRevision = await getCurrentSyncRevision(currentDb);
+
+      res.status(200);
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.flushHeaders?.();
+
+      const writeEvent = (eventName: string, data: Record<string, unknown>) => {
+        if (res.writableEnded) return;
+        res.write(`event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`);
+      };
+
+      writeEvent('connected', {
+        revision: initialRevision,
+        db_instance_id: dbInstanceId,
+        server_time: new Date().toISOString(),
+      });
+
+      const onSyncUpdate = (evt: SyncBroadcastEvent) => {
+        if (actor.role !== 'super_admin' && evt.centerId && evt.centerId !== actor.center_id) {
+          return;
+        }
+        writeEvent('sync_update', {
+          revision: evt.revision,
+          tables: evt.tables,
+          sourceDeviceId: evt.sourceDeviceId,
+          actorId: evt.actorId,
+          timestamp: evt.timestamp,
+        });
+      };
+
+      syncEventHub.on('sync_update', onSyncUpdate);
+
+      const keepAliveTimer = setInterval(() => {
+        if (!res.writableEnded) {
+          res.write(`: keepalive ${Date.now()}\n\n`);
+        }
+      }, 20000);
+
+      let cleanedUp = false;
+      const cleanup = () => {
+        if (cleanedUp) return;
+        cleanedUp = true;
+        clearInterval(keepAliveTimer);
+        syncEventHub.off('sync_update', onSyncUpdate);
+      };
+
+      req.on('close', cleanup);
+      res.on('close', cleanup);
+    })
+  );
 
   // Multi-Tenant Scoped Bundle Endpoint
   app.get(
@@ -726,6 +858,7 @@ export function createApiApp(): express.Express {
       }));
 
       const dbInfo = isSuper ? getDbPersistenceInfo() : null;
+      const syncRevision = await getCurrentSyncRevision(currentDb);
 
       res.json({
         centers,
@@ -753,6 +886,7 @@ export function createApiApp(): express.Express {
         current_user: user,
         server_time: new Date().toISOString(),
         db_instance_id: dbInstanceId,
+        sync_revision: syncRevision,
         ...(dbInfo
           ? {
               system_diagnostics: {
@@ -921,6 +1055,12 @@ export function createApiApp(): express.Express {
           deviceId: auditSource,
         });
         await currentDb.persistNow();
+        await bumpSyncRevision(currentDb, {
+          tables: ['users', 'audit_logs'],
+          sourceDeviceId: body.device_id,
+          actorId: actor.id,
+          centerId: body.center_id || actor.center_id,
+        });
         res.json({ ok: true, id: existingById.id, status: nextStatus });
         return;
       }
@@ -976,6 +1116,12 @@ export function createApiApp(): express.Express {
       });
 
       await currentDb.persistNow();
+      await bumpSyncRevision(currentDb, {
+        tables: ['users', 'audit_logs'],
+        sourceDeviceId: body.device_id,
+        actorId: actor.id,
+        centerId: body.center_id || actor.center_id,
+      });
       res.json({ ok: true, id: newId, status: initialStatus });
     })
   );
@@ -1067,6 +1213,12 @@ export function createApiApp(): express.Express {
       });
 
       await currentDb.persistNow();
+      await bumpSyncRevision(currentDb, {
+        tables: ['users', 'audit_logs'],
+        sourceDeviceId: device_id,
+        actorId: actor.id,
+        centerId: target.center_id || actor.center_id,
+      });
       res.json({ ok: true, id: target.id, status });
     })
   );
@@ -1127,6 +1279,12 @@ export function createApiApp(): express.Express {
         deviceId: String(req.headers['x-itqan-device'] || 'web'),
       });
       await currentDb.persistNow();
+      await bumpSyncRevision(currentDb, {
+        tables: ['users', 'audit_logs'],
+        sourceDeviceId: String(req.headers['x-itqan-device'] || 'web'),
+        actorId: actor.id,
+        centerId: target.center_id || actor.center_id,
+      });
       res.json({ ok: true, id: target.id });
     })
   );
@@ -1155,6 +1313,7 @@ export function createApiApp(): express.Express {
       }
 
       const appliedIds: string[] = [];
+      const appliedTables = new Set<string>();
       const conflicts: Array<{ mutationId: string; table: string; recordId: string; reason: string }> = [];
 
       const checkPerm = (perm: PermissionKey) =>
@@ -1200,6 +1359,7 @@ export function createApiApp(): express.Express {
             );
             if (alreadyApplied) {
               appliedIds.push(m.id);
+              appliedTables.add(m.table);
               continue;
             }
           }
@@ -2604,6 +2764,7 @@ export function createApiApp(): express.Express {
           }
 
           if (m.id && appliedIds[appliedIds.length - 1] === m.id) {
+            appliedTables.add(m.table);
             await runSql(
               currentDb,
               'INSERT OR IGNORE INTO sync_applied_mutations (mutation_id, user_id, table_name, record_id, applied_at) VALUES (?, ?, ?, ?, ?)',
@@ -2621,7 +2782,16 @@ export function createApiApp(): express.Express {
       }
 
       await currentDb.persistNow();
-      res.json({ appliedIds, conflicts, server_time: new Date().toISOString() });
+      const syncRevision =
+        appliedIds.length > 0
+          ? await bumpSyncRevision(currentDb, {
+              tables: Array.from(appliedTables),
+              sourceDeviceId: device_id || 'web',
+              actorId: actor.id,
+              centerId: actor.role === 'super_admin' ? null : actor.center_id,
+            })
+          : await getCurrentSyncRevision(currentDb);
+      res.json({ appliedIds, conflicts, sync_revision: syncRevision, server_time: new Date().toISOString() });
     })
   );
 
@@ -2650,6 +2820,12 @@ export function createApiApp(): express.Express {
         deviceId: device_id || 'web',
       });
       await currentDb.persistNow();
+      await bumpSyncRevision(currentDb, {
+        tables: ['audit_logs'],
+        sourceDeviceId: device_id || 'web',
+        actorId: actor.id,
+        centerId: actor.center_id,
+      });
       res.json({ ok: true });
     })
   );
@@ -2686,6 +2862,11 @@ export function createApiApp(): express.Express {
         afterValue: `تم التحقق من سلامة الملف واستعادة السجلات (${Object.keys(payload || {}).length} جداول)`,
       });
       await currentDb.persistNow();
+      await bumpSyncRevision(currentDb, {
+        tables: ['audit_logs', 'backup'],
+        actorId: actor.id,
+        centerId: center_id || actor.center_id,
+      });
       res.json({ ok: true });
     })
   );

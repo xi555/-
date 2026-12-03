@@ -377,9 +377,15 @@ async function main() {
     const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
     const page = await ctx.newPage();
 
-    await page.goto(BASE_URL, { waitUntil: 'networkidle', timeout: 25000 });
-    await page.getByRole('button', { name: 'تخطي' }).click({ timeout: 10000 });
-    await page.getByPlaceholder('أدخل رقم الهوية').fill('700000001');
+    await page.goto(BASE_URL, { waitUntil: 'domcontentloaded', timeout: 25000 });
+    const skipBtn = page.getByRole('button', { name: 'تخطي' });
+    const nidInput = page.getByPlaceholder('أدخل رقم الهوية');
+    await Promise.race([
+      skipBtn.waitFor({ state: 'visible', timeout: 10000 }).then(() => skipBtn.click()),
+      nidInput.waitFor({ state: 'visible', timeout: 10000 }),
+    ]);
+    await nidInput.waitFor({ state: 'visible', timeout: 10000 });
+    await nidInput.fill('700000001');
     await page.getByPlaceholder('••••••••').fill('SuperPassword123!');
     await page.getByRole('button', { name: 'تسجيل الدخول' }).click();
     await page.locator('main').getByText('صفحات الحفظ اليوم').waitFor({ state: 'visible', timeout: 15000 });

@@ -751,6 +751,10 @@ export const SettingsModule: React.FC = () => {
     resolveSyncConflict,
     logout,
     notifyToast,
+    cloudAuthUser,
+    cloudSyncBusy,
+    connectFirebaseCloud,
+    disconnectFirebaseCloud,
   } = useItqan();
 
   const tab = settingsTab;
@@ -1780,6 +1784,38 @@ export const SettingsModule: React.FC = () => {
               <span className="font-mono-num">
                 آخر مزامنة: {lastSyncAt ? lastSyncAt.replace('T', ' ').slice(0, 19) : 'محلي بالكامل'}
               </span>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3.5 py-2.5 text-xs">
+              <div className="min-w-0">
+                <p className="font-bold text-slate-900 dark:text-white">
+                  الربط الاحتياطي مع سحابة Firebase Firestore
+                </p>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                  {cloudAuthUser
+                    ? `متصل بالحساب السحابي: ${cloudAuthUser.email || cloudAuthUser.uid}`
+                    : 'اربط حساب Google لتفعيل النسخ السحابي المباشر على Firestore إلى جانب الخادم المركزي.'}
+                </p>
+              </div>
+              {cloudAuthUser ? (
+                <button
+                  type="button"
+                  disabled={cloudSyncBusy}
+                  onClick={() => void disconnectFirebaseCloud()}
+                  className="rounded-xl border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50"
+                >
+                  فصل الربط السحابي
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={cloudSyncBusy || !isOnline}
+                  onClick={() => void connectFirebaseCloud()}
+                  className="rounded-xl bg-[#064E3B] px-3.5 py-1.5 text-[11px] font-semibold text-white hover:bg-[#053d2e] disabled:opacity-50"
+                >
+                  {cloudSyncBusy ? 'جاري الربط...' : 'ربط حساب Google (Firebase)'}
+                </button>
+              )}
             </div>
 
             {lastSyncError && (

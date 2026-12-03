@@ -472,6 +472,7 @@ export interface SystemStateBundle {
   current_user?: UserAccount;
   server_time: string;
   db_instance_id?: string;
+  sync_revision?: number;
   system_diagnostics?: {
     storage_mode: 'external_postgres' | 'custom_persistent_dir' | 'local_app_directory';
     is_custom_data_dir: boolean;

@@ -19,6 +19,16 @@ import {
   type OutboxMutation,
   type SyncOperationLog,
 } from '../db/offlineDb.ts';
+import type { User as FirebaseUser } from 'firebase/auth';
+import {
+  DEFAULT_FIRESTORE_WORKSPACE_ID,
+  ensureFirestoreUserAndWorkspace,
+  mirrorRecordToFirestore,
+  signInFirebaseWithGoogle,
+  signOutFirebase,
+  subscribeFirebaseAuth,
+  subscribeFirestoreWorkspace,
+} from '../services/firestoreSync.ts';
 import {
   mergeBundlesNonDestructive,
   syncManager,
@@ -90,6 +100,7 @@ interface ItqanContextValue {
   isOnline: boolean;
   isSyncing: boolean;
   isPolling: boolean;
+  isRealtimeConnected: boolean;
   offlineReady: boolean;
   isRestoringSession: boolean;
   isLocalOfflineSession: boolean;
@@ -147,7 +158,7 @@ interface ItqanContextValue {
     op: 'upsert' | 'delete',
     record: T
   ) => Promise<void>;
-  refreshBundleFromServer: (overrideToken?: string) => Promise<void>;
+  refreshBundleFromServer: (overrideToken?: string, overrideUser?: UserAccount) => Promise<void>;
   createOrUpdateUser: (payload: Record<string, unknown>) => Promise<void>;
   toggleUserStatus: (userId: string, status: 'نشط' | 'موقوف', source?: string) => Promise<void>;
   deleteUserAccount: (userId: string) => Promise<void>;
@@ -158,6 +169,10 @@ interface ItqanContextValue {
   openCertificateStudioForStudents: (studentIds: string[]) => void;
   clearPendingCertificateStudents: () => void;
   knownDocIdsRef: React.MutableRefObject<Set<string>>;
+  cloudAuthUser: { uid: string; email: string | null; displayName: string | null } | null;
+  cloudSyncBusy: boolean;
+  connectFirebaseCloud: () => Promise<void>;
+  disconnectFirebaseCloud: () => Promise<void>;
 }
 
 const ItqanContext = createContext<ItqanContextValue | null>(null);
@@ -211,14 +226,20 @@ export const ItqanProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [activeStudentIdForProfile, setActiveStudentIdForProfile] = useState<string | null>(null);
   const [pendingCertificateStudentIds, setPendingCertificateStudentIds] = useState<string[]>([]);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
+  const [cloudSyncBusy, setCloudSyncBusy] = useState<boolean>(false);
 
   const userRef = useRef<UserAccount | null>(null);
   userRef.current = user;
+  const firebaseUserRef = useRef<FirebaseUser | null>(null);
+  firebaseUserRef.current = firebaseUser;
+  const firestoreOwnerUidRef = useRef<string | null>(null);
   const tokenRef = useRef<string | null>(null);
   tokenRef.current = token;
   const bundleRef = useRef<SystemStateBundle | null>(null);
   bundleRef.current = bundle;
   const knownDocIdsRef = useRef<Set<string>>(new Set());
+  const activeRefreshRef = useRef<{ token: string; promise: Promise<void> } | null>(null);
   const isLocalOfflineSession = token === 'local-offline-session';
 
   const openSettingsTab = useCallback((tab: SettingsTabId) => {
@@ -285,53 +306,80 @@ export const ItqanProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }, 3800);
   }, []);
 
-  const refreshBundleFromServer = useCallback(async (overrideToken?: string) => {
-    const activeToken = overrideToken || tokenRef.current;
-    if (!activeToken || activeToken === 'local-offline-session') return;
-    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+  const refreshBundleFromServer = useCallback(
+    async (overrideToken?: string, overrideUser?: UserAccount) => {
+      const activeToken = overrideToken || tokenRef.current;
+      if (!activeToken || activeToken === 'local-offline-session') return;
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
 
-    const remoteBundle = await apiFetchJson<SystemStateBundle>('/api/sync/bundle', {
-      headers: {
-        Authorization: `Bearer ${activeToken}`,
-      },
-    });
-
-    const [localBundle, pending, prevInstanceId] = await Promise.all([
-      loadBundleFromIdb().catch(() => null),
-      getOutboxMutations().catch(() => []),
-      getLastServerInstanceId().catch(() => null),
-    ]);
-
-    const { mergedBundle, recoveryMutations } = mergeBundlesNonDestructive(
-      localBundle,
-      remoteBundle,
-      pending,
-      prevInstanceId
-    );
-
-    if (remoteBundle.db_instance_id) {
-      await setLastServerInstanceId(remoteBundle.db_instance_id).catch(() => {});
-    }
-
-    bundleRef.current = mergedBundle;
-    setBundle(mergedBundle);
-    await saveBundleToIdb(mergedBundle).catch(() => {});
-
-    if (remoteBundle.current_user) {
-      userRef.current = remoteBundle.current_user;
-      setUser(remoteBundle.current_user);
-      void updateOfflineVaultUserMeta(remoteBundle.current_user).catch(() => {});
-    }
-
-    if (recoveryMutations.length > 0) {
-      for (const rec of recoveryMutations) {
-        await syncManager.enqueueMutation(rec.table, 'upsert', rec.record).catch(() => {});
+      if (activeRefreshRef.current && activeRefreshRef.current.token === activeToken) {
+        await activeRefreshRef.current.promise;
+        return;
       }
-      await syncManager.selectiveSync({ suppressErrorToast: true, autoTriggered: true }).catch(() => {});
-    }
 
-    await syncManager.refreshFromStorage().catch(() => {});
-  }, []);
+      const run = async () => {
+        const remoteBundle = await apiFetchJson<SystemStateBundle>('/api/sync/bundle', {
+          headers: {
+            Authorization: `Bearer ${activeToken}`,
+          },
+        });
+
+        const resolvedUser = remoteBundle.current_user || overrideUser || userRef.current;
+        const scopeKey = resolvedUser?.national_id;
+        const ownerUserId = resolvedUser?.id;
+
+        if (typeof remoteBundle.sync_revision === 'number') {
+          syncManager.setKnownRevision(remoteBundle.sync_revision);
+        }
+
+        const [localBundle, pending, prevInstanceId] = await Promise.all([
+          loadBundleFromIdb(scopeKey).catch(() => null),
+          getOutboxMutations(ownerUserId).catch(() => []),
+          getLastServerInstanceId(scopeKey).catch(() => null),
+        ]);
+
+        const { mergedBundle, recoveryMutations } = mergeBundlesNonDestructive(
+          localBundle,
+          remoteBundle,
+          pending,
+          prevInstanceId
+        );
+
+        if (remoteBundle.db_instance_id) {
+          await setLastServerInstanceId(remoteBundle.db_instance_id, scopeKey).catch(() => {});
+        }
+
+        bundleRef.current = mergedBundle;
+        setBundle(mergedBundle);
+        await saveBundleToIdb(mergedBundle, scopeKey).catch(() => {});
+
+        if (remoteBundle.current_user) {
+          userRef.current = remoteBundle.current_user;
+          setUser(remoteBundle.current_user);
+          syncManager.setAuthToken(activeToken, remoteBundle.current_user.id);
+          void updateOfflineVaultUserMeta(remoteBundle.current_user).catch(() => {});
+        }
+
+        if (recoveryMutations.length > 0) {
+          for (const rec of recoveryMutations) {
+            await syncManager.enqueueMutation(rec.table, 'upsert', rec.record).catch(() => {});
+          }
+          await syncManager.selectiveSync({ suppressErrorToast: true, autoTriggered: true }).catch(() => {});
+        }
+
+        await syncManager.refreshFromStorage().catch(() => {});
+      };
+
+      const promise = run().finally(() => {
+        if (activeRefreshRef.current?.promise === promise) {
+          activeRefreshRef.current = null;
+        }
+      });
+      activeRefreshRef.current = { token: activeToken, promise };
+      await promise;
+    },
+    []
+  );
 
   useEffect(() => {
     const unsubSync = syncManager.subscribe(setSyncSnapshot);
@@ -347,9 +395,12 @@ export const ItqanProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       onAfterPush: async () => {
         await refreshBundleFromServer();
       },
+      onRemoteUpdate: async () => {
+        await refreshBundleFromServer();
+      },
       onSyncSuccess: (count) => {
         if (count > 0) {
-          notifyToast(`تمت مزامنة ${count} عملية مع قاعدة البيانات المحلية بنجاح`, 'success');
+          notifyToast(`تمت مزامنة ${count} عملية مع قاعدة البيانات المركزية بنجاح`, 'success');
         }
       },
       onSyncConflicts: (conflicts) => {
@@ -363,10 +414,10 @@ export const ItqanProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       onConnectivityChange: (online) => {
         if (userRef.current) {
           if (online) {
-            notifyToast('عاد الاتصال — جاري المزامنة التلقائية مع قاعدة البيانات المحلية', 'info');
+            notifyToast('عاد الاتصال — جاري المزامنة الفورية مع قاعدة البيانات المركزية', 'info');
             void refreshBundleFromServer().catch(() => {});
           } else {
-            notifyToast('انقطع الاتصال بالخادم المحلي — سيتم الحفظ في IndexedDB والمزامنة تلقائيًا', 'warning');
+            notifyToast('انقطع الاتصال بالخادم — سيتم الحفظ في القائمة الآمنة والمزامنة تلقائيًا فور عودة الاتصال', 'warning');
           }
         }
       },
@@ -374,19 +425,106 @@ export const ItqanProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   }, [notifyToast, refreshBundleFromServer]);
 
   useEffect(() => {
-    syncManager.setAuthToken(token);
-  }, [token]);
+    syncManager.setAuthToken(token, user?.id ?? null);
+  }, [token, user?.id]);
+
+  // Safety recovery: if a remote session is active without a loaded bundle (e.g. after transient startup error), retry automatically
+  useEffect(() => {
+    if (!user || !token || token === 'local-offline-session' || bundle || isRestoringSession) return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+    const timer = setTimeout(() => {
+      void refreshBundleFromServer(token, user).catch(() => {});
+    }, 2500);
+    return () => clearTimeout(timer);
+  }, [user, token, bundle, isRestoringSession, refreshBundleFromServer]);
+
+  const connectFirebaseCloud = useCallback(async () => {
+    setCloudSyncBusy(true);
+    try {
+      const fbUser = await signInFirebaseWithGoogle();
+      setFirebaseUser(fbUser);
+      firebaseUserRef.current = fbUser;
+      const ws = await ensureFirestoreUserAndWorkspace(
+        fbUser,
+        userRef.current,
+        DEFAULT_FIRESTORE_WORKSPACE_ID
+      );
+      firestoreOwnerUidRef.current = ws.ownerUid;
+      notifyToast('تم ربط السحابة الفورية (Firebase Firestore) بنجاح', 'success');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'تعذر ربط الحساب السحابي';
+      notifyToast(msg, 'error');
+    } finally {
+      setCloudSyncBusy(false);
+    }
+  }, [notifyToast]);
+
+  const disconnectFirebaseCloud = useCallback(async () => {
+    setCloudSyncBusy(true);
+    try {
+      await signOutFirebase();
+      setFirebaseUser(null);
+      firebaseUserRef.current = null;
+      firestoreOwnerUidRef.current = null;
+      notifyToast('تم فصل الربط مع سحابة Firebase', 'info');
+    } finally {
+      setCloudSyncBusy(false);
+    }
+  }, [notifyToast]);
+
+  useEffect(() => {
+    const unsub = subscribeFirebaseAuth((fbUser) => {
+      setFirebaseUser(fbUser);
+      firebaseUserRef.current = fbUser;
+    });
+    return unsub;
+  }, []);
+
+  useEffect(() => {
+    if (!firebaseUser || !firebaseUser.emailVerified || !user) return;
+    let active = true;
+    let unsubFirestore: (() => void) | null = null;
+
+    void ensureFirestoreUserAndWorkspace(firebaseUser, user, DEFAULT_FIRESTORE_WORKSPACE_ID)
+      .then((ws) => {
+        if (!active) return;
+        firestoreOwnerUidRef.current = ws.ownerUid;
+        unsubFirestore = subscribeFirestoreWorkspace({
+          fbUser: firebaseUser,
+          workspaceId: ws.workspaceId,
+          onRemoteChange: () => {
+            if (tokenRef.current && tokenRef.current !== 'local-offline-session') {
+              void refreshBundleFromServer().catch(() => {});
+            }
+          },
+          onError: () => {
+            // Structured FirestoreErrorInfo already logged by handleFirestoreError
+          },
+        });
+      })
+      .catch(() => {
+        // Keep central API sync active even if Firestore workspace access is not yet granted
+      });
+
+    return () => {
+      active = false;
+      unsubFirestore?.();
+    };
+  }, [firebaseUser, user, refreshBundleFromServer]);
 
   const logout = useCallback(() => {
     tokenRef.current = null;
     userRef.current = null;
     bundleRef.current = null;
+    activeRefreshRef.current = null;
+    knownDocIdsRef.current.clear();
     setToken(null);
     setUser(null);
     setBundle(null);
+    setSelectedCenterFilter('all');
     setActiveSection('dashboard');
     setAppLocked(false);
-    syncManager.setAuthToken(null);
+    syncManager.setAuthToken(null, null);
     void clearActiveSession().catch(() => {});
   }, []);
 
@@ -475,9 +613,10 @@ export const ItqanProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         if (savedToken === 'local-offline-session') {
           tokenRef.current = 'local-offline-session';
           userRef.current = restored.user;
+          syncManager.setAuthToken('local-offline-session', restored.user.id);
           setToken('local-offline-session');
           setUser(restored.user);
-          if (restored.user.center_id) setSelectedCenterFilter(restored.user.center_id);
+          setSelectedCenterFilter(restored.user.center_id || 'all');
           setBundle(restored.bundle || EMPTY_BUNDLE);
           if (active) setIsRestoringSession(false);
           return;
@@ -501,25 +640,37 @@ export const ItqanProvider: React.FC<{ children: React.ReactNode }> = ({ childre
               return;
             }
 
-            const cachedBundle = restored.bundle || (await loadBundleFromIdb().catch(() => null));
-            if (!active) return;
-
+            syncManager.setAuthToken(savedToken, me.user.id);
             tokenRef.current = savedToken;
             userRef.current = me.user;
             setToken(savedToken);
             setUser(me.user);
-            if (me.user.center_id) setSelectedCenterFilter(me.user.center_id);
-            if (cachedBundle && !bundleRef.current) {
-              bundleRef.current = cachedBundle;
-              setBundle(cachedBundle);
-            } else if (!bundleRef.current) {
-              bundleRef.current = EMPTY_BUNDLE;
-              setBundle(EMPTY_BUNDLE);
-            }
+            setSelectedCenterFilter(me.user.center_id || 'all');
 
             await saveActiveSession(me.user.national_id).catch(() => {});
             await updateOfflineVaultUserMeta(me.user).catch(() => {});
-            await refreshBundleFromServer(savedToken).catch(() => {});
+
+            // Always fetch the central server bundle BEFORE falling back to cached state so a fresh
+            // device never renders stale or zeroed numbers when cloud data already exists.
+            try {
+              await refreshBundleFromServer(savedToken, me.user);
+            } catch (bundleErr) {
+              const cachedBundle =
+                restored.bundle || (await loadBundleFromIdb(me.user.national_id).catch(() => null));
+              if (!active) return;
+              if (cachedBundle && !bundleRef.current) {
+                bundleRef.current = cachedBundle;
+                setBundle(cachedBundle);
+                notifyToast('تم عرض البيانات المحفوظة محليًا ريثما تكتمل المزامنة مع السحابة', 'info');
+              } else if (!bundleRef.current) {
+                const msg =
+                  bundleErr instanceof Error
+                    ? bundleErr.message
+                    : 'تعذر جلب البيانات من قاعدة البيانات المركزية';
+                notifyToast(msg, 'error');
+              }
+            }
+
             if (active) setIsRestoringSession(false);
             return;
           } catch (err) {
@@ -532,12 +683,18 @@ export const ItqanProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         }
 
         if (active) {
+          const cachedForUser =
+            restored.bundle || (await loadBundleFromIdb(restored.user.national_id).catch(() => null));
+          syncManager.setAuthToken(restored.token, restored.user.id);
           tokenRef.current = restored.token;
           userRef.current = restored.user;
           setToken(restored.token);
           setUser(restored.user);
-          if (restored.user.center_id) setSelectedCenterFilter(restored.user.center_id);
-          setBundle(restored.bundle || EMPTY_BUNDLE);
+          setSelectedCenterFilter(restored.user.center_id || 'all');
+          if (cachedForUser) {
+            bundleRef.current = cachedForUser;
+            setBundle(cachedForUser);
+          }
         }
       } catch {
         // ignore
@@ -570,15 +727,17 @@ export const ItqanProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             'لا يمكن التحقق من الحساب دون اتصال بالخادم. تأكد من تسجيل الدخول بالخادم مرة واحدة أولًا أو صحة كلمة المرور.'
           );
         }
-        const cached = await loadBundleFromIdb();
+        const cached = await loadBundleFromIdb(normNid);
         if (!cached) {
-          throw new Error('التطبيق غير مهيأ للعمل دون إنترنت بعد.');
+          throw new Error('التطبيق غير مهيأ للعمل دون إنترنت لهذا الحساب بعد.');
         }
+        syncManager.setAuthToken(offlineRes.token, offlineRes.user.id);
         tokenRef.current = offlineRes.token;
         userRef.current = offlineRes.user;
+        bundleRef.current = cached;
         setToken(offlineRes.token);
         setUser(offlineRes.user);
-        if (offlineRes.user.center_id) setSelectedCenterFilter(offlineRes.user.center_id);
+        setSelectedCenterFilter(offlineRes.user.center_id || 'all');
         setBundle(cached);
         await saveActiveSession(normNid);
         notifyToast(reasonToast, 'info');
@@ -599,15 +758,30 @@ export const ItqanProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           }),
         });
 
-        tokenRef.current = res.token;
-        userRef.current = res.user;
-        setToken(res.token);
-        setUser(res.user);
-        if (res.user.center_id) setSelectedCenterFilter(res.user.center_id);
-
         await saveOfflineCredential(normNid, password, res.user, res.token);
         await saveActiveSession(normNid);
-        await refreshBundleFromServer(res.token);
+        syncManager.setAuthToken(res.token, res.user.id);
+        tokenRef.current = res.token;
+        userRef.current = res.user;
+        knownDocIdsRef.current.clear();
+
+        // Fetch authoritative cloud/central bundle BEFORE committing dashboard user state
+        // so new devices never render zero/empty metrics on initial entry.
+        try {
+          await refreshBundleFromServer(res.token, res.user);
+        } catch (bundleErr) {
+          const cached = await loadBundleFromIdb(normNid).catch(() => null);
+          if (cached) {
+            bundleRef.current = cached;
+            setBundle(cached);
+          } else {
+            throw bundleErr;
+          }
+        }
+
+        setSelectedCenterFilter(res.user.center_id || 'all');
+        setToken(res.token);
+        setUser(res.user);
       } catch (err) {
         if (err instanceof TypeError || (err instanceof ApiClientError && err.isNetworkOrGatewayError)) {
           await tryOfflineFallback('تم تسجيل الدخول محليًا (تعذر الوصول للخادم)');
@@ -637,13 +811,15 @@ export const ItqanProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         }),
       });
 
-      tokenRef.current = res.token;
-      userRef.current = res.user;
-      setToken(res.token);
-      setUser(res.user);
       await saveOfflineCredential(normNid, payload.password, res.user, res.token);
       await saveActiveSession(normNid);
-      await refreshBundleFromServer(res.token);
+      syncManager.setAuthToken(res.token, res.user.id);
+      tokenRef.current = res.token;
+      userRef.current = res.user;
+      await refreshBundleFromServer(res.token, res.user);
+      setSelectedCenterFilter(res.user.center_id || 'all');
+      setToken(res.token);
+      setUser(res.user);
       notifyToast('تمت تهيئة منصة إتقان وحفظ البيانات في قاعدة البيانات بنجاح', 'success');
     },
     [notifyToast, refreshBundleFromServer]
@@ -663,7 +839,7 @@ export const ItqanProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       } catch {
         // ignore
       }
-      const existingLocal = await loadBundleFromIdb();
+      const existingLocal = await loadBundleFromIdb(normNid);
       const existingHasData = Boolean(
         existingLocal &&
           ((existingLocal.centers?.length || 0) > 0 ||
@@ -680,8 +856,9 @@ export const ItqanProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const finalBundle = existingHasData && existingLocal ? existingLocal : builtBundle;
       const localToken = 'local-offline-session';
       await saveOfflineCredential(normNid, payload.password, localUser, localToken);
-      await saveBundleToIdb(finalBundle);
+      await saveBundleToIdb(finalBundle, normNid);
       await saveActiveSession(normNid);
+      syncManager.setAuthToken(localToken, localUser.id);
       setToken(localToken);
       setUser(localUser);
       setBundle(finalBundle);
@@ -838,13 +1015,26 @@ export const ItqanProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         }
       }
 
-      bundleRef.current = nextBundle;
-      setBundle(nextBundle);
-      await saveBundleToIdb(nextBundle).catch(() => {});
-
       const actor = userRef.current;
       const activeToken = tokenRef.current;
+
+      bundleRef.current = nextBundle;
+      setBundle(nextBundle);
+      await saveBundleToIdb(nextBundle, actor?.national_id).catch(() => {});
+
       if (!actor || !activeToken || activeToken === 'local-offline-session') return;
+
+      const activeFbUser = firebaseUserRef.current;
+      if (activeFbUser && activeFbUser.emailVerified) {
+        void mirrorRecordToFirestore({
+          fbUser: activeFbUser,
+          workspaceId: DEFAULT_FIRESTORE_WORKSPACE_ID,
+          ownerUid: firestoreOwnerUidRef.current || activeFbUser.uid,
+          table: String(table),
+          op,
+          record: recWithMeta,
+        }).catch(() => {});
+      }
 
       await syncManager.enqueueAndSync(String(table), op, recWithMeta, baseVersion);
     },
@@ -881,7 +1071,7 @@ export const ItqanProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const reconcileWithServer = useCallback(async (): Promise<ReconciliationSummary> => {
     const checkedAt = new Date().toISOString();
-    const pending = await getOutboxMutations().catch(() => []);
+    const pending = await getOutboxMutations(userRef.current?.id).catch(() => []);
     const activeToken = tokenRef.current;
     if (activeToken === 'local-offline-session') {
       return {
@@ -907,7 +1097,7 @@ export const ItqanProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           table: m.table,
           recordId: String(m.record.id || m.record.center_id || ''),
           op: m.op,
-          reason: m.last_error || 'في انتظار الاتصال بالخادم المحلي',
+          reason: m.last_error || 'في انتظار الاتصال بالخادم المركزي',
           localVersion: Number(m.record.version || 1),
           remoteVersion: null,
           localRecord: m.record,
@@ -918,7 +1108,7 @@ export const ItqanProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
 
     await syncManager.flush({ forceBundleRefresh: true, retryConflicted: true, suppressErrorToast: true });
-    const afterPending = await getOutboxMutations().catch(() => []);
+    const afterPending = await getOutboxMutations(userRef.current?.id).catch(() => []);
     const afterConflicts = syncManager.getSnapshot().conflicts;
     const conflictMap = new Map(afterConflicts.map((c) => [c.mutationId, c]));
 
@@ -952,11 +1142,11 @@ export const ItqanProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       if (resolution === 'accept_remote') {
         await syncManager.discardMutation(mutationId);
         await refreshBundleFromServer();
-        notifyToast('تم اعتماد نسخة قاعدة البيانات المحلية وتجاهل التعديل المعلق', 'info');
+        notifyToast('تم اعتماد نسخة قاعدة البيانات المركزية وتجاهل التعديل المعلق', 'info');
         return;
       }
 
-      const pending = await getOutboxMutations().catch(() => []);
+      const pending = await getOutboxMutations(userRef.current?.id).catch(() => []);
       const target = pending.find((m) => m.id === mutationId);
       if (target) {
         await syncManager.discardMutation(mutationId);
@@ -1069,7 +1259,7 @@ export const ItqanProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           ...base,
           audit_logs: [localEntry, ...(base.audit_logs || [])],
         };
-        void saveBundleToIdb(nextBundle).catch(() => {});
+        void saveBundleToIdb(nextBundle, actor.national_id).catch(() => {});
         return nextBundle;
       });
 
@@ -1128,6 +1318,7 @@ export const ItqanProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         isOnline: syncSnapshot.isOnline,
         isSyncing: syncSnapshot.isSyncing,
         isPolling: syncSnapshot.isPolling,
+        isRealtimeConnected: syncSnapshot.isRealtimeConnected,
         offlineReady: syncSnapshot.offlineReady,
         isRestoringSession,
         isLocalOfflineSession,
@@ -1179,6 +1370,16 @@ export const ItqanProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         openCertificateStudioForStudents,
         clearPendingCertificateStudents,
         knownDocIdsRef,
+        cloudAuthUser: firebaseUser
+          ? {
+              uid: firebaseUser.uid,
+              email: firebaseUser.email,
+              displayName: firebaseUser.displayName,
+            }
+          : null,
+        cloudSyncBusy,
+        connectFirebaseCloud,
+        disconnectFirebaseCloud,
       }}
     >
       {children}

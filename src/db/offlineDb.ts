@@ -34,6 +34,7 @@ export interface OutboxMutation {
   op: 'upsert' | 'delete';
   record: Record<string, unknown>;
   base_version?: number;
+  owner_user_id?: string;
   created_at: string;
   attempts: number;
   last_error?: string;
@@ -157,8 +158,15 @@ function bundleHasMeaningfulData(bundle: SystemStateBundle | null | undefined): 
   );
 }
 
-export async function saveBundleToIdb(bundle: SystemStateBundle): Promise<void> {
+export async function saveBundleToIdb(bundle: SystemStateBundle, scopeKey?: string): Promise<void> {
   const db = await getOfflineDb();
+  const resolvedScope = (scopeKey || bundle.current_user?.national_id || '').trim();
+  if (resolvedScope) {
+    await db.put('bundle', bundle, `bundle_${resolvedScope}`);
+    if (bundleHasMeaningfulData(bundle)) {
+      await db.put('bundle', bundle, `bundle_backup_${resolvedScope}`);
+    }
+  }
   await db.put('bundle', bundle, 'current_bundle');
   if (bundleHasMeaningfulData(bundle)) {
     await db.put('bundle', bundle, 'bundle_safety_backup');
@@ -172,25 +180,49 @@ export async function saveBundleToIdb(bundle: SystemStateBundle): Promise<void> 
   }
 }
 
-export async function loadBundleFromIdb(): Promise<SystemStateBundle | null> {
+export async function loadBundleFromIdb(scopeKey?: string): Promise<SystemStateBundle | null> {
   const db = await getOfflineDb();
+  const resolvedScope = (scopeKey || '').trim();
+  if (resolvedScope) {
+    const scoped = (await db.get('bundle', `bundle_${resolvedScope}`)) as SystemStateBundle | undefined;
+    if (scoped) return scoped;
+    const scopedBackup = (await db.get('bundle', `bundle_backup_${resolvedScope}`)) as
+      | SystemStateBundle
+      | undefined;
+    if (scopedBackup) return scopedBackup;
+    const legacy = (await db.get('bundle', 'current_bundle')) as SystemStateBundle | undefined;
+    if (legacy && legacy.current_user?.national_id === resolvedScope) {
+      return legacy;
+    }
+    return null;
+  }
   const data = (await db.get('bundle', 'current_bundle')) as SystemStateBundle | undefined;
-  if (bundleHasMeaningfulData(data)) return data as SystemStateBundle;
+  if (data) return data;
   const backup = (await db.get('bundle', 'bundle_safety_backup')) as SystemStateBundle | undefined;
-  if (bundleHasMeaningfulData(backup)) return backup as SystemStateBundle;
-  return data || backup || null;
+  return backup || null;
 }
 
-export async function getLastServerInstanceId(): Promise<string | null> {
+export async function getLastServerInstanceId(scopeKey?: string): Promise<string | null> {
   if (typeof indexedDB === 'undefined') return null;
   const db = await getOfflineDb();
+  const resolvedScope = (scopeKey || '').trim();
+  if (resolvedScope) {
+    const scoped = (await db.get('meta', `last_server_instance_id_${resolvedScope}`)) as
+      | string
+      | undefined;
+    if (scoped) return scoped;
+  }
   const val = (await db.get('meta', 'last_server_instance_id')) as string | undefined;
   return val || null;
 }
 
-export async function setLastServerInstanceId(instanceId: string): Promise<void> {
+export async function setLastServerInstanceId(instanceId: string, scopeKey?: string): Promise<void> {
   if (typeof indexedDB === 'undefined' || !instanceId) return;
   const db = await getOfflineDb();
+  const resolvedScope = (scopeKey || '').trim();
+  if (resolvedScope) {
+    await db.put('meta', instanceId, `last_server_instance_id_${resolvedScope}`);
+  }
   await db.put('meta', instanceId, 'last_server_instance_id');
 }
 
@@ -210,10 +242,12 @@ export async function enqueueOutboxMutation(
 ): Promise<OutboxMutation> {
   const db = await getOfflineDb();
   const targetKey = getOutboxRecordKey(mutation.table, mutation.record);
+  const incomingOwner = mutation.owner_user_id || '';
   const existingAll = (await db.getAll('outbox')) as OutboxMutation[];
   const existingSame = targetKey
     ? existingAll.find(
         (m) =>
+          (m.owner_user_id || '') === incomingOwner &&
           m.table === mutation.table &&
           getOutboxRecordKey(m.table, m.record) === targetKey
       )
@@ -241,6 +275,7 @@ export async function enqueueOutboxMutation(
         ...existingSame,
         record: { ...existingSame.record, ...mutation.record },
         base_version: existingSame.base_version ?? mutation.base_version,
+        owner_user_id: existingSame.owner_user_id ?? mutation.owner_user_id,
         last_error: undefined,
       };
       await db.put('outbox', updated);
@@ -252,6 +287,7 @@ export async function enqueueOutboxMutation(
       op: mutation.op,
       record: mutation.record,
       base_version: existingSame.base_version ?? mutation.base_version,
+      owner_user_id: existingSame.owner_user_id ?? mutation.owner_user_id,
       last_error: undefined,
     };
     await db.put('outbox', replaced);
@@ -272,15 +308,22 @@ export async function updateOutboxMutation(mutation: OutboxMutation): Promise<vo
   await db.put('outbox', mutation);
 }
 
-export async function getOutboxMutations(): Promise<OutboxMutation[]> {
+export async function getOutboxMutations(ownerUserId?: string): Promise<OutboxMutation[]> {
   const db = await getOfflineDb();
   const items = (await db.getAll('outbox')) as OutboxMutation[];
-  return items.sort((a, b) => a.created_at.localeCompare(b.created_at));
+  const filtered = ownerUserId
+    ? items.filter((m) => !m.owner_user_id || m.owner_user_id === ownerUserId)
+    : items;
+  return filtered.sort((a, b) => a.created_at.localeCompare(b.created_at));
 }
 
-export async function getOutboxCount(): Promise<number> {
-  const db = await getOfflineDb();
-  return db.count('outbox');
+export async function getOutboxCount(ownerUserId?: string): Promise<number> {
+  if (!ownerUserId) {
+    const db = await getOfflineDb();
+    return db.count('outbox');
+  }
+  const items = await getOutboxMutations(ownerUserId);
+  return items.length;
 }
 
 export async function removeOutboxMutations(ids: string[]): Promise<void> {
@@ -409,7 +452,7 @@ export async function restoreActiveOfflineSession(): Promise<{
   if (!entry || new Date(entry.expires_at).getTime() < Date.now() || entry.user?.status !== 'نشط') {
     return null;
   }
-  const bundle = await loadBundleFromIdb();
+  const bundle = await loadBundleFromIdb(active.national_id);
   return {
     user: entry.user,
     token: entry.token,
